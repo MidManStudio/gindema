@@ -48,6 +48,17 @@ impl ContainerKey {
         BASE64.encode(&self.0)
     }
 
+    /// Builds a key directly from 32 raw bytes — an AES-256 key a caller
+    /// already has in that form (an embedded byte array, bytes read from a
+    /// file) rather than as base64 text. The `[u8; 32]` parameter makes a
+    /// wrong-length error impossible by construction, unlike
+    /// [`ContainerKey::from_base64`], which has to validate a string's
+    /// decoded length at runtime. Added for `gindema-ffi`, whose C ABI
+    /// passes a key as a fixed 32-byte buffer; useful on its own too.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes.to_vec())
+    }
+
     /// Parses a key from base64.
     ///
     /// # Errors
@@ -81,6 +92,21 @@ mod tests {
     #[test]
     fn two_generated_keys_are_different() {
         assert_ne!(ContainerKey::generate(), ContainerKey::generate());
+    }
+
+    #[test]
+    fn from_bytes_round_trips_with_a_generated_keys_raw_form() {
+        let key = ContainerKey::generate();
+        // There's no public accessor for the raw bytes (by design -- see
+        // the rest of this crate, which never needs one), so round-trip
+        // through from_bytes via the one existing way to get bytes back
+        // out: to_base64, decoded back to raw bytes.
+        let raw: [u8; 32] = base64::engine::general_purpose::STANDARD
+            .decode(key.to_base64())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(ContainerKey::from_bytes(raw), key);
     }
 
     #[test]

@@ -2,6 +2,51 @@
 
 ## [Unreleased]
 
+- **`gindema-ffi` is new: the workspace's first FFI crate.** A C ABI over
+  `gindema-guard` (runtime anti-tamper) and `gindema-container` (read-only
+  archive access), for a native game to link — prompted by a real
+  integration target, `MidManStudio/tower-of-babylon` (C99 + raylib,
+  Android/browser), whose own existing Rust FFI integration
+  (mid-engine's `mid_net_quic`) this crate's conventions were read off
+  directly rather than invented fresh: status codes (the first four share
+  `mid_net.h`'s own numbers), panic-guarding every function via
+  `catch_unwind`, null checks first, opaque handles with matching
+  `_new`/`_free` pairs, and a hand-written header verified against a real
+  compiled C program rather than `cbindgen`-generated. One consolidated
+  library (`gindema`/`gindema.h`), not one per protection-core crate,
+  deliberately: a native program can only link one Rust `staticlib`'s
+  worth of `std`/`core` symbols, the same reason mid-engine's own FFI
+  crate absorbs its facade's driver/server exports into one library. Also
+  builds as a `cdylib`, so a program that's already spent its one static
+  slot on `mid_net_quic` can still link `gindema` dynamically. The web/
+  WASM build is explicitly out of scope for this pass (Tower of Babylon's
+  own `mid_net_quic` integration is native-only too; its separate
+  `EM_JS`/WASM-bridge precedent for DixScript's published WASM build isn't
+  something this crate has an equivalent of yet). `gindema-vm` has no FFI
+  surface yet either — which specific routine to protect is a decision
+  for whoever integrates this, not one made here.
+  - `gindema-container` gained one small, backward-compatible addition
+    this crate needed: `ContainerKey::from_bytes([u8; 32]) -> Self` (there
+    was previously no way to build a key from raw bytes, only
+    `generate()`/`from_base64()`). 19 unit tests + 1 doctest (up from
+    18 + 1).
+  - 21 unit tests across `status.rs`/`guard_ffi.rs`/`container_ffi.rs`,
+    plus `smoke-test/test.c` — a real C program, 36 checks, compiled and
+    run against *both* the static and shared library forms (zero compiler
+    warnings, exit code 0 both times) — including reading
+    `smoke-test/fixture.gctn`, an archive actually built with
+    `gindema-cli pack`, confirming the CLI's output and this crate's
+    reading genuinely interoperate rather than each only being tested
+    against their own crate's internals in isolation.
+  - Confirmed directly in the sandbox, not assumed: overriding
+    `unsafe_code` to `"allow"` for one crate under a workspace that denies
+    it outright means not using `[lints] workspace = true` for that crate
+    at all (there's no way to inherit-but-override one entry) — every
+    other workspace lint this crate still wants (`missing_docs`,
+    `undocumented_unsafe_blocks`) is restated by hand instead, confirmed
+    to still enforce correctly and to not trip the
+    `cargo::missing_lints_inheritance` warning the other four unopted
+    crates get.
 - **`gindema-cli` gained `flatten`/`fluff` subcommands**, wiring up
   `gindema-obfuscate`'s `flatten_control_flow`/`obfuscate_with_fluff` (the
   previous entry below) so they can actually be run on a real program file

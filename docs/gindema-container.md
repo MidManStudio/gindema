@@ -112,12 +112,20 @@ message says so rather than guessing which one happened.
 ### `key.rs`
 **What it does:** `ContainerKey` — `generate()` (via `dixscript`'s own
 `Aes256Encryptor`, see "Overview" above), `to_base64()`/`from_base64()`
-for storing or embedding a key. `from_base64` validates both that the
-string is valid base64 *and* that it decodes to exactly 32 bytes, rather
-than accepting any base64 string and failing later, confusingly, inside
-`dixscript`'s own code.
+for storing or embedding a key, and `from_bytes([u8; 32]) -> Self` — added
+for `gindema-ffi`, whose C ABI hands a key over as a 32-byte buffer, not a
+string. The `[u8; 32]` array parameter (rather than a `&[u8]` needing a
+length check, the way `from_base64` has to check its *decoded* length)
+makes a wrong-length error impossible by construction, so unlike
+`from_base64` this constructor can't fail at all. `from_base64` validates
+both that the string is valid base64 *and* that it decodes to exactly 32
+bytes, rather than accepting any base64 string and failing later,
+confusingly, inside `dixscript`'s own code.
 
-**Tests:** inline. A generated key round-trips through base64; two
+**Tests:** inline, 4 (up from 3). A generated key round-trips through
+base64; `from_bytes` round-trips with a generated key's own raw form (the
+one way to get those bytes back out from outside this crate is still
+`to_base64`, decoded — there's no raw-bytes accessor, by design); two
 generated keys differ (no shared state, no accidental reuse); invalid
 base64 and a too-short (but validly-encoded) key are both rejected.
 
@@ -212,18 +220,25 @@ clearly rather than panicking or silently returning something wrong.
 
 ## CI and Workflows
 
-See `.github/workflows/ci.yml` (workspace-wide, workflow_dispatch only),
-which still excludes `gindema-container` from the broad `--workspace`
-clippy/test/fmt sweep, same as every prior session. `cargo test -p
-gindema-container` runs 18 unit tests + 1 doctest **and actually exercises
+See `.github/workflows/ci.yml` (workspace-wide, workflow_dispatch only).
+`cargo test -p gindema-container` runs 19 unit tests + 1 doctest (up from
+18 + 1, for the new `from_bytes` constructor) **and actually exercises
 dixscript's real encrypt/decrypt/compress/decompress code** (see the
 "Overview" section's note on this) — `cargo clippy -p gindema-container
 --all-targets -- -D warnings` and `cargo fmt -p gindema-container --
---check` are both clean. Verified in the sandbox on Rust 1.100. **Not yet
-run through the project's real GitHub Actions workflow** — only the
-sandbox has exercised this so far, and this crate in particular (new,
-deep in a large external dependency's API) is the one most worth an actual
-CI run confirming before relying on it further.
+--check` are both clean. Verified in the sandbox on Rust 1.100.
+
+This crate *is* part of the real `ci.yml`'s workspace-wide sweep — `cargo
+test`/`clippy --all-targets`/`fmt --check`, all three with no
+per-crate exclusion in the workflow itself. The "exclude gindema-container"
+language in earlier sessions' own sandbox verification steps was this
+project's own extra caution while this crate was new and deep in a large
+external dependency's API, not a real exclusion anywhere in `ci.yml` or
+`Cargo.toml` — and the real GitHub Actions run at commit `f8e0115`
+(189 tests, clippy and fmt clean) already confirmed this crate passing
+there, same as every other crate in the workspace. The `from_bytes`
+addition here hasn't been through a real CI run of its own yet; see the
+root `README.md`/`CHANGELOG.md`.
 
 ## Fixes and Problems
 

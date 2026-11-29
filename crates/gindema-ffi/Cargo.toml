@@ -1,0 +1,39 @@
+[package]
+name = "gindema-ffi"
+version = "0.0.1"
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "C ABI over gindema-guard and gindema-container, for a native game written in C, C#, or anything else that links a C library."
+publish = false
+
+# One consolidated library, not one per protection-core crate, deliberately:
+# see docs/gindema-ffi.md's Overview for why (the same reason mid-engine's
+# mid-net-transport-quinn-ffi absorbs mid-net's own driver/server FFI --
+# two independently-built Rust staticlibs cannot be linked into one native
+# program).
+[lib]
+name = "gindema"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+gindema-common = { path = "../gindema-common" }
+gindema-guard = { path = "../gindema-guard" }
+gindema-container = { path = "../gindema-container" }
+# Only to get a ContainerKey's raw bytes back out via to_base64 -- see
+# container_ffi.rs's key_to_bytes. Same version gindema-container itself
+# pins.
+base64 = "0.21"
+
+# Deliberately NOT `workspace = true`: the workspace denies unsafe_code
+# outright, and an FFI boundary cannot exist without it. Every other
+# workspace lint is kept, restated by hand rather than inherited, so this
+# exception is exactly one lint wide -- see docs/gindema-ffi.md's "Fixes
+# and Problems" for why `workspace = true` itself can't be partially
+# overridden (confirmed by testing it, not assumed).
+[lints.rust]
+unsafe_code = "allow"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"

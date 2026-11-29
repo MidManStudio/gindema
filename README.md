@@ -22,8 +22,9 @@ state-dependent decoding (`obfuscate_with_fluff`) — see
 currently is, and for the one correct pipeline order (honeypot, then
 flatten, then fluff, then opcode remap) the four compose in. `gindema-guard`
 has its first real pass too — timing/checksum watchdog plus
-pollution-state reads, see `docs/gindema-guard.md` for real limits — but
-doesn't use `gindema-ptr` yet and isn't wired into anything.
+pollution-state reads, see `docs/gindema-guard.md` for real limits — and
+is now reachable from outside Rust via `gindema-ffi` (below), though it
+still doesn't use `gindema-ptr`.
 `gindema-common` has two real things in it now (a shared checksum, used by
 `gindema-guard`; a shared `SplitMix64`, used by `gindema-obfuscate` and
 `gindema-container`), though not yet the shared error types/traits its own
@@ -39,16 +40,30 @@ honeypot slots and lazy per-asset decryption. Building and testing it
 means `dixscript`'s own crypto code actually ran in the sandbox, a
 deliberate departure from this project's earlier "don't execute
 DixScript-Rust" practice — flagged prominently in that doc rather than
-done quietly. **The whole workspace's `ci.yml` has been run for real on
+done quietly. `gindema-ffi` is new: the workspace's first FFI crate, a C
+ABI over `gindema-guard` and `gindema-container` (read-only) for a native
+game to link — see `docs/gindema-ffi.md` for why it's one consolidated
+library rather than one per crate, and for the real precedent
+(`MidManStudio/tower-of-babylon`'s own `mid_net_quic` integration) its
+conventions were read off. Verified with a real, compiled C program
+(`smoke-test/test.c`, 36 checks) against both the static and shared
+library forms, not just `cargo test` — including reading a `fixture.gctn`
+archive built by `gindema-cli pack` itself, a real cross-check that the
+CLI and this crate agree on the format. `gindema-vm`'s FFI (running a
+specific protected routine from C) isn't exposed yet — which routine to
+protect is a decision for whoever integrates this, not one made here.
+**The whole workspace's `ci.yml` has been run for real on
 GitHub Actions once already** (rustc 1.100.0, commit `f8e0115`: 189 tests
 passed, clippy and fmt both clean) — every crate up to that point,
 `gindema-container` included, had only ever been sandbox-verified before
 that. `gindema-vm`'s `decode_program`/`interleave_fluff`,
 `gindema-obfuscate`'s `flatten_control_flow`/`obfuscate_with_fluff`
-(control-flow flattening and state-dependent decoding), and `gindema-cli`'s
-new `flatten`/`fluff` subcommands exposing them were all added after that
-confirmed run and are **sandbox-verified only so far** — not yet through a
-real CI run of their own.
+(control-flow flattening and state-dependent decoding), `gindema-cli`'s
+`flatten`/`fluff` subcommands exposing them, and now the whole `gindema-ffi`
+crate (plus `gindema-container`'s small `ContainerKey::from_bytes`
+addition) were all added after that confirmed run and are
+**sandbox-verified only so far** — not yet through a real CI run of their
+own.
 `mirage-ffmpeg` and `mirage-cli` are also still scaffold stage. `pixelflip-*`
 is real and working. `mirage-core` (pattern format and frame application)
 and `mirage-train` (offline training and evaluation against CLIP) are
@@ -91,6 +106,7 @@ Protection core:
 - `crates/gindema-obfuscate` - compiler passes
 - `crates/gindema-guard` - runtime anti-tamper watchdog
 - `crates/gindema-container` - encrypted asset container (built on dixscript)
+- `crates/gindema-ffi` - C ABI over gindema-guard/gindema-container for a native game to link
 - `crates/gindema-ptr` - vendored type-erased pointer primitives (from mid-engine's `mid-ptr`)
 - `crates/gindema-bits` - bit-level stream I/O for the VM's bytecode format (not vendored after all — see `docs/gindema-bits.md`)
 - `crates/gindema-cli` - the distributable protection-core CLI

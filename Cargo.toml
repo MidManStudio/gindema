@@ -6,6 +6,7 @@ members = [
   "crates/gindema-obfuscate",
   "crates/gindema-guard",
   "crates/gindema-container",
+  "crates/gindema-ffi",
   "crates/gindema-ptr",
   "crates/gindema-bits",
   "crates/gindema-cli",
