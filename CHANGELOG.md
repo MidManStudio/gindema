@@ -2,6 +2,45 @@
 
 ## [Unreleased]
 
+- **`mirage-ffmpeg` and `mirage-cli` are implemented** (previously pure
+  scaffold stubs). `mirage-ffmpeg` pipes a video's frames through the
+  system `ffmpeg`/`ffprobe` binaries — decode to raw RGB8, apply
+  `mirage-core`'s `Pattern::apply_rgb8` to each frame in this process,
+  re-encode, then remux the result against the *original* file's own
+  audio track with `-c:a copy` so the audio is a byte-for-byte copy, never
+  piped through Rust at all. Still images (PNG/JPEG) go through the
+  `image` crate directly instead, no `ffmpeg` involved. `mirage-cli` gets
+  an `apply`/`info` pair, built with `clap` (matching `mirage-train`,
+  this tool's own sibling) rather than `gindema-cli`'s hand-rolled parser
+  — a deliberate, accepted inconsistency between the two CLI families.
+  - The whole decode → perturb → encode → remux design was worked out by
+    hand against a real synthetic test video (`ffmpeg testsrc`/`sine`)
+    before any Rust code existed: confirmed the raw-frame byte counts,
+    confirmed `ffprobe -of csv=s=x:p=0`'s exact output shape rather than
+    assuming a format, and confirmed that an optional audio map
+    (`-map 1:a:0?`) makes the remux step correct whether or not the input
+    has audio — without it, mapping a nonexistent audio stream is a hard
+    `ffmpeg` error (exit 234).
+  - Decode/encode stderr is captured to sibling temp files, never piped:
+    with a live read-from-one-child/write-to-another loop in the middle,
+    an unread stderr pipe can fill its OS buffer and deadlock the whole
+    pipeline the moment `ffmpeg` logs anything. Worked out as a design
+    decision up front, not discovered by a hang.
+  - `mirage-ffmpeg` gets 8 unit tests plus 2 real end-to-end integration
+    tests that build an actual synthetic video and push it through the
+    real pipeline, checking dimensions/frame count, *byte-identical*
+    audio (not just "has an audio stream"), a no-audio input producing a
+    clean video-only output, and the perturbation landing in the expected
+    magnitude with nothing wildly off — a tight per-pixel epsilon bound
+    doesn't survive a real lossy H.264 re-encode (confirmed directly: a
+    high-contrast test pattern drifted individual pixels up to ~22 levels
+    under an 8-level epsilon from compression alone), so the check is on
+    the mean change plus a generous ceiling, not an exact per-pixel bound.
+  - `mirage-cli` exercised for real as a binary against a real video and a
+    real PNG (`info`, `apply` to both, and the error path against a
+    corrupt pattern file), not just `cargo test`.
+  - Sandbox-verified only so far — not yet through the project's real
+    GitHub Actions workflow.
 - **`gindema-ffi` is new: the workspace's first FFI crate.** A C ABI over
   `gindema-guard` (runtime anti-tamper) and `gindema-container` (read-only
   archive access), for a native game to link — prompted by a real

@@ -10,3 +10,4 @@ publish = false
 [dependencies]
 gindema-common = { path = "../gindema-common" }
 mirage-core = { path = "../mirage-core" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
