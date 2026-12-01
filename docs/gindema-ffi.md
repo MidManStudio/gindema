@@ -204,6 +204,36 @@ both real assets byte-for-byte, a too-small buffer, an invalid asset id,
 and the wrong key rejected (visibly, via dixscript's own logged decryption
 error on stderr — expected output for that one check, not a test failure).
 
+### Android cross-compile — verified from this side, not end to end
+**What was actually checked**, without a real Android NDK (not available
+in the sandbox this was done in — downloading one isn't reachable from
+here): `rustup`-equivalent install of just the `armv7-linux-androideabi`
+std library (no NDK needed for this part — it's Rust's own prebuilt
+target `std`, not a C toolchain), then:
+```
+cargo rustc -p gindema-ffi --lib --crate-type staticlib --release --target armv7-linux-androideabi
+```
+succeeds with **no C compiler at all** (confirmed: before the
+`dixscript` default-features trim in `gindema-container`'s own docs, this
+same command failed at `ring`'s build script wanting
+`arm-linux-androideabi-clang`; after the trim, gindema's entire dependency
+graph for this target is pure Rust). The resulting `libgindema.a` was
+checked with `nm --defined-only`: **all 25 functions `gindema.h`
+declares are present**, nothing missing, nothing unexpectedly absent.
+
+The **`cdylib`** form (`--crate-type cdylib`, the one Tower of Babylon's
+own build actually links, for the reason the limit above gives) could
+**not** be verified the same way: producing a `.so` means actually
+invoking a linker for the target, and without the NDK's `clang` the build
+falls back to the host's own `ld`, which fails outright
+(`relocations in generic ELF (EM: 40)` — it cannot link ARM object code at
+all). This is expected, not a bug in this crate: it's exactly why the real
+link/package/run verification for the `cdylib` form belongs to Tower of
+Babylon's own Android CI (which does have a real NDK), not to this
+sandbox. Treat the `cdylib` form as unverified beyond "the `staticlib`
+form's identical source compiles clean for this target with no C
+dependencies left to trip over" until that CI run confirms it for real.
+
 ## Known limits (intentional, for this pass)
 
 - **`gindema-vm` has no FFI surface yet.** Running a specific obfuscated
@@ -231,13 +261,14 @@ error on stderr — expected output for that one check, not a test failure).
   (`scripts/build_android.sh` and friends), which this delivery doesn't
   do, since nobody's asked this crate to actually be wired into that
   repo's build yet, only to exist and be real.
-- **No Android/Desktop build-script integration exists for this crate
-  itself** (unlike `mid_net_quic`, which Tower of Babylon's
-  `scripts/build_android.sh` already builds and links as a documented
-  stage) — this pass produces a working, C-tested library and header;
-  wiring a `cargo rustc --target armv7-linux-androideabi --crate-type
-  staticlib -p gindema-ffi` stage into an actual game's build is the next
-  real step, not attempted here.
+- **Android build-script integration now exists in Tower of Babylon**
+  (`scripts/build_android.sh`'s `gindema` stage, `TOWER_GINDEMA`) — see
+  "Android cross-compile" below for what was verified from this crate's
+  side. As that limit above already said, the two-static-libraries problem
+  with `mid_net_quic` means this crate is linked there as a `cdylib`
+  (`libgindema.so`), not a `staticlib` — the real NDK link/package/runtime
+  steps are Tower of Babylon's own CI to confirm, not this repo's; see
+  that project's own docs for what's verified there and what isn't yet.
 - **`gindema_container_open` re-validates by calling `ContainerReader::open`
   an extra time up front**, on top of the one every subsequent accessor
   call makes internally (see `container_ffi.rs`'s own notes above) — one

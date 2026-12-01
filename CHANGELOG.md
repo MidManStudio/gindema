@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+- **`gindema-container` now depends on `dixscript` with
+  `default-features = false`.** This crate only ever calls
+  `GzipCompressor`/`Aes256Encryptor` — both unconditional `dixscript`
+  dependencies — but `dixscript`'s own *default* features
+  (`cloud-import`, `bzip2-support`, `xz-support`, `rayon-support`) were
+  all coming along unused, and `cloud-import` specifically pulls in
+  `reqwest`+`tokio`+(via `rustls-tls`) `ring`, a partly-C crate. Confirmed
+  directly: `cargo rustc -p gindema-ffi --crate-type staticlib --target
+  armv7-linux-androideabi` failed at `ring`'s build script wanting an
+  Android NDK `clang` that doesn't exist outside a real NDK install; with
+  the trim, the same command succeeds with no C toolchain at all, and all
+  25 of `gindema-ffi`'s header-declared functions are present in the
+  cross-compiled output (confirmed with `nm --defined-only`, not assumed).
+  All 19+21 unit tests and the real compiled-C smoke test (both library
+  forms) pass unchanged. See `docs/gindema-container.md`'s new
+  "Dependency footprint" section and `docs/gindema-ffi.md`'s new "Android
+  cross-compile" section.
 - **`mirage-ffmpeg` and `mirage-cli` are implemented** (previously pure
   scaffold stubs). `mirage-ffmpeg` pipes a video's frames through the
   system `ffmpeg`/`ffprobe` binaries — decode to raw RGB8, apply

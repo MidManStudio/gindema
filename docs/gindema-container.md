@@ -240,6 +240,31 @@ there, same as every other crate in the workspace. The `from_bytes`
 addition here hasn't been through a real CI run of its own yet; see the
 root `README.md`/`CHANGELOG.md`.
 
+## Dependency footprint
+
+`Cargo.toml` depends on `dixscript` with `default-features = false`. This
+crate only ever calls `GzipCompressor` and `Aes256Encryptor` (see "Why this
+bypasses `DLMPipelineExecutor`" above) — both unconditional, non-feature-
+gated dependencies of `dixscript` itself (`flate2` with its pure-Rust
+`rust_backend` feature, and the RustCrypto `aes-gcm` crate). `dixscript`'s
+own *default* features are `cloud-import`, `bzip2-support`, `xz-support`,
+`rayon-support` — none of them touched by anything this crate calls, and
+`cloud-import` specifically pulls in `reqwest`+`tokio`, which (through
+`reqwest`'s `rustls-tls` feature) pulls in `ring`, a partly-C/assembly
+crate. Confirmed directly, not assumed: with `dixscript`'s defaults left
+on, `cargo rustc -p gindema-ffi --crate-type staticlib --target
+armv7-linux-androideabi` failed at `ring`'s build script with `failed to
+find tool "arm-linux-androideabi-clang"` — a real Android NDK clang that
+only exists on a machine with the NDK installed, not in this sandbox or on
+a plain CI runner. Turning off `dixscript`'s defaults drops `reqwest`/
+`tokio`/`ring`/`bzip2`/`lzma-rust2` entirely; the same cross-compile then
+succeeds with no C toolchain at all (pure Rust, archived straight into a
+`.a`), confirmed by cross-compiling for real and checking every function
+`gindema-ffi`'s own header declares is present in the output
+(`nm --defined-only`, 25/25 symbols found). All 19+21 unit tests plus the
+real compiled-C smoke test (both library forms) still pass unchanged after
+the trim.
+
 ## Fixes and Problems
 
 - One implementation fix during development, not a design change: two
