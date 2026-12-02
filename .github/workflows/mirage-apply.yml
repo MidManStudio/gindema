@@ -1,0 +1,153 @@
+# .github/workflows/mirage-apply.yml
+name: mirage apply
+
+# Manual only. Puts a trained mirage pattern onto a video or a photo and hands the result back as a download.
+#   1. Get the clip into the repo (GitHub: Add file > Upload files, into a folder such as mirage-in/ -- the browser limit is about 25 MB),
+#      or have a direct https link to it.
+#   2. Run workflow: say where the clip is, and where the pattern comes from (pattern_run_id OR pattern_path).
+#   3. When it finishes, download the "mirage-result" artifact: the processed file, comparison pictures and a short report.
+# The audio track is copied through untouched. A video is re-encoded (x264), which is the only unavoidable quality cost besides the pattern.
+on:
+  workflow_dispatch:
+    inputs:
+      input:
+        description: "The video or photo: a path in this repo (mirage-in/clip.mp4) or a direct https link"
+        type: string
+        required: true
+      pattern_run_id:
+        description: "Run id (the number in its URL) of a finished 'mirage-train bench' run that had run_training on. Empty: use pattern_path"
+        type: string
+        default: ""
+      pattern_path:
+        description: "Path of a .mirp pattern file in this repo (used only when pattern_run_id is empty)"
+        type: string
+        default: ""
+      variant:
+        description: "Which pattern from the training run: aspect (aspect-aware windows, newer) or legacy"
+        type: choice
+        default: aspect
+        options: [aspect, legacy]
+      crf:
+        description: "Video quality for the re-encode, 0-51 (lower = better and bigger; 18 is close to lossless)"
+        type: string
+        default: "18"
+
+permissions:
+  contents: read
+  actions: read   # to download an artifact from an earlier run
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version | head -n 1
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-gindema-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-gindema-
+
+      - name: Download the pattern from a training run
+        if: ${{ inputs.pattern_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: mirage-train-run
+          path: pattern-dl
+          run-id: ${{ inputs.pattern_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Build mirage-cli
+        run: cargo build -p mirage-cli --release
+
+      - name: Get the input and the pattern
+        env:
+          INPUT: ${{ inputs.input }}
+          RUN_ID: ${{ inputs.pattern_run_id }}
+          PATTERN_PATH: ${{ inputs.pattern_path }}
+          VARIANT: ${{ inputs.variant }}
+        run: |
+          set -euo pipefail
+          mkdir -p in out
+          case "$INPUT" in
+            http://*|https://*)
+              name="$(basename "${INPUT%%\?*}")"
+              curl -fL --retry 3 --retry-delay 5 -o "in/$name" "$INPUT" ;;
+            *)
+              [ -f "$INPUT" ] || { echo "no file at '$INPUT' in this repo (did the upload get committed?)"; exit 1; }
+              cp "$INPUT" "in/$(basename "$INPUT")" ;;
+          esac
+          ls -l in
+          if [ -n "$RUN_ID" ]; then
+            pattern="$(find pattern-dl -path "*/${VARIANT}/pattern.mirp" | head -n 1)"
+            [ -n "$pattern" ] || { echo "run $RUN_ID has no ${VARIANT}/pattern.mirp (was run_training on? have its artifacts expired?)"; find pattern-dl -type f | head -n 20; exit 1; }
+          else
+            pattern="$PATTERN_PATH"
+            [ -f "$pattern" ] || { echo "give pattern_run_id or a pattern_path that exists in this repo"; exit 1; }
+          fi
+          echo "$pattern" > pattern.path
+          ./target/release/mirage-cli info "$pattern"
+
+      - name: Apply the pattern
+        env:
+          CRF: ${{ inputs.crf }}
+        run: |
+          set -euo pipefail
+          case "$CRF" in ''|*[!0-9]*) echo "crf must be a whole number"; exit 1 ;; esac
+          pattern="$(cat pattern.path)"
+          f="$(ls in | head -n 1)"
+          stem="${f%.*}"; ext="${f##*.}"
+          lext="$(printf '%s' "$ext" | tr 'A-Z' 'a-z')"
+          case "$lext" in png|jpg|jpeg|mp4|mov|mkv) outext="$lext" ;; *) outext="mp4" ;; esac
+          ./target/release/mirage-cli apply --pattern "$pattern" --input "in/$f" --output "out/${stem}.mirage.${outext}" --crf "$CRF"
+          ls -l out
+
+      - name: Compare and report
+        run: |
+          set -uo pipefail
+          f="$(ls in | head -n 1)"
+          stem="${f%.*}"
+          o="$(find out -maxdepth 1 -type f -printf '%f\n' | head -n 1)"
+          mkdir -p out/compare
+          lext="$(printf '%s' "${f##*.}" | tr 'A-Z' 'a-z')"
+          case "$lext" in
+            png|jpg|jpeg) cp "in/$f" out/compare/original.png 2>/dev/null || ffmpeg -v error -y -i "in/$f" out/compare/original.png
+                          ffmpeg -v error -y -i "out/$o" out/compare/mirage.png ;;
+            *) ffmpeg -v error -y -ss 1 -i "in/$f" -frames:v 1 out/compare/original.png || ffmpeg -v error -y -i "in/$f" -frames:v 1 out/compare/original.png
+               ffmpeg -v error -y -ss 1 -i "out/$o" -frames:v 1 out/compare/mirage.png || ffmpeg -v error -y -i "out/$o" -frames:v 1 out/compare/mirage.png ;;
+          esac
+          # What the pattern changed, brightened 16x so it can be seen at all (the real change is 8/255 at most).
+          ffmpeg -v error -y -i out/compare/original.png -i out/compare/mirage.png -lavfi \
+            "blend=all_mode=difference,lutrgb=r='clip(val*16,0,255)':g='clip(val*16,0,255)':b='clip(val*16,0,255)'" out/compare/difference_x16.png
+          psnr="$(ffmpeg -hide_banner -i "out/$o" -i "in/$f" -lavfi "[0:v][1:v]psnr" -f null - 2>&1 | grep -o 'average:[0-9.inf]*' | tail -n 1 || true)"
+          {
+            echo "## mirage apply"
+            echo
+            echo "- **Input:** \`$f\` ($(du -h "in/$f" | cut -f1))"
+            echo "- **Output:** \`$o\` ($(du -h "out/$o" | cut -f1))"
+            echo "- **Pattern:** $(cat pattern.path) — $(./target/release/mirage-cli info "$(cat pattern.path)")"
+            echo "- **PSNR, original vs result:** ${psnr:-n/a} dB (higher = closer to the original; ~40+ is hard to tell apart by eye)"
+            echo
+            echo "Not measured here: whether an AI vision model is actually thrown off by it. That needs the CLIP model; this run only shows what was done to the pixels."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the result
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: mirage-result
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 14
