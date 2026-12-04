@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+- **`gindema-vm` gained `Vm::run_with_args`** (a program's locals seeded
+  from caller-supplied values, instead of always starting at `Int(0)`) —
+  `run`/`run_with_step_limit` are now thin wrappers over it with an empty
+  argument slice, confirmed by a dedicated test to behave exactly as
+  before. Added because `gindema-ffi`'s new `vm_ffi.rs` needed a way to
+  pass real runtime inputs into a program; `VmError` gained `TooManyArgs`
+  for when a caller gives more values than the program has locals.
+- **`gindema-ffi` gained `vm_ffi.rs`: a C ABI over `gindema-vm`.**
+  Deliberately generic — load compiled bytecode, run it with `i64`
+  arguments, get an `i64` back — this crate ships no particular program.
+  The first real one, `programs/floor_quality_gate.gvasm`, is a
+  line-for-line port of Tower of Babylon's floor-layout acceptance check
+  (`dungeon_generator.c`'s `MeetsTargets`/`RouteMinFor`): pure scalar
+  arithmetic, which is exactly what `gindema-vm` as it stands can already
+  express, chosen as the first case specifically because it fits without
+  needing anything bigger. Cross-checked once, by hand, against a real
+  compiled C program implementing the identical formula across 57,024
+  input combinations — 0 mismatches — before trusting it in any test.
+  `smoke-test/test.c` gained 8 real checks against this exact fixture
+  (44/44 total, both library forms, zero warnings); a new
+  `tests/floor_quality_gate.rs` re-checks a smaller but still real sweep
+  through the same public FFI every `cargo test` run.
+  `docs/gindema-vm-v2-plan.md` (new) is the concrete plan for what
+  `gindema-vm` needs before a *bigger* routine (loops, arrays, a real
+  seeded RNG — Tower of Babylon's actual floor generator, not just its
+  acceptance check) could be protected the same way: addressable memory,
+  call/return, and wrapping/bitwise ops, each grounded in that real file's
+  actual numbers (up to 128×128 tiles, 8 retry attempts, a custom PCG32).
+  Nothing in that plan is implemented yet — `run_with_args` is the one
+  piece of groundwork it needed regardless, because the quality gate
+  needed it too.
 - **`gindema-container` now depends on `dixscript` with
   `default-features = false`.** This crate only ever calls
   `GzipCompressor`/`Aes256Encryptor` — both unconditional `dixscript`

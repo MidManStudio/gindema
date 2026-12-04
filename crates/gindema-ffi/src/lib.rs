@@ -3,20 +3,23 @@
 // live in docs/gindema-ffi.md, section "lib.rs"
 // ============================================================================
 
-//! C ABI over `gindema-guard` (runtime anti-tamper) and `gindema-container`
-//! (encrypted asset reading) — the first FFI surface this workspace has
-//! had, for a native game written in C, C#, or anything else that can link
-//! a C library. One consolidated library (`gindema`, `gindema.h`) covering
-//! both, deliberately, rather than one per crate — see "Why one library"
-//! below.
+//! C ABI over `gindema-guard` (runtime anti-tamper), `gindema-container`
+//! (encrypted asset reading) and `gindema-vm` (running a compiled
+//! program's bytecode) — for a native game written in C, C#, or anything
+//! else that can link a C library. One consolidated library (`gindema`,
+//! `gindema.h`) covering all three, deliberately, rather than one per
+//! crate — see "Why one library" below.
 //!
-//! `gindema-vm` (running obfuscated bytecode) has no FFI surface here yet:
-//! which specific routine a game would want to protect that way is a
-//! design decision for whoever's integrating it, not one this crate should
-//! make unilaterally. `gindema-obfuscate`'s four passes run at build time
-//! (already reachable through `gindema-cli`'s `flatten`/`fluff`/`remap`),
-//! not at runtime, so they have no FFI surface either, by design, not by
-//! omission.
+//! `vm_ffi`'s surface is deliberately generic (load bytes, run with `i64`
+//! arguments, get an `i64` back) — it ships no particular program. Which
+//! routine a game actually protects this way, what its inputs and result
+//! mean, and how the compiled bytecode reaches the game's own build are
+//! all the integrator's decisions, not this crate's; Tower of Babylon's
+//! own `docs/dungeon.md` documents its first real one (a floor layout's
+//! quality-gate check) as a worked example. `gindema-obfuscate`'s four
+//! passes run at build time (already reachable through `gindema-cli`'s
+//! `flatten`/`fluff`/`remap`), not at runtime, so they have no FFI surface
+//! at all, by design, not by omission.
 //!
 //! # Why one library
 //! A native program can link exactly one Rust `staticlib`'s worth of
@@ -61,6 +64,7 @@
 mod container_ffi;
 mod guard_ffi;
 mod status;
+mod vm_ffi;
 
 pub use container_ffi::{
     gindema_container_asset_count, gindema_container_free, gindema_container_key_from_base64,
@@ -78,3 +82,7 @@ pub use guard_ffi::{
     GindemaTimingWindow, GindemaWatch,
 };
 pub use status::GindemaStatus;
+pub use vm_ffi::{
+    gindema_vm_program_free, gindema_vm_program_load, gindema_vm_program_local_count,
+    gindema_vm_run_i64, GindemaVmProgram,
+};

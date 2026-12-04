@@ -55,6 +55,30 @@ pub enum GindemaStatus {
     DecryptFailed = -26,
     /// Decompression failed -- a corrupted archive, most likely.
     DecompressFailed = -27,
+    /// [`crate::vm_ffi::gindema_vm_program_load`]: the bytes didn't parse
+    /// as a `gindema_vm::Program` (wrong format, corrupted, or a version
+    /// this build doesn't read).
+    VmInvalidProgram = -28,
+    /// [`crate::vm_ffi::gindema_vm_run_i64`]: more argument values were
+    /// given than the program has local slots to receive them in.
+    VmTooManyArgs = -29,
+    /// The program executed more instructions than the interpreter's step
+    /// limit allows — a runaway loop, or a program that is simply too
+    /// long for one call; see `gindema_vm::Vm::run`'s own docs.
+    VmStepLimitExceeded = -30,
+    /// The program itself was invalid once running (a bad opcode, a stack
+    /// underflow, a type mismatch, and so on) — every other
+    /// `gindema_vm::VmError` variant. These should never happen with a
+    /// program that was tested before shipping; lumped into one code
+    /// rather than one each, unlike this file's `ContainerError` mapping
+    /// above, because none of them are something a caller running an
+    /// already-authored program would act on differently from the others.
+    VmProgramError = -31,
+    /// The program halted without leaving an `i64`-compatible value on
+    /// top of the stack (nothing at all, or a `Float` — `gindema_vm_run_i64`
+    /// only ever produces `i64`s, converting a `Bool` result but not a
+    /// `Float` one).
+    VmNoResult = -32,
 }
 
 impl GindemaStatus {

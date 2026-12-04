@@ -43,7 +43,8 @@ impl Vm {
     /// Runs `program` to completion (a `Halt` instruction, or the stream
     /// running out) and returns whatever is left on top of the stack, if
     /// anything. Uses [`DEFAULT_STEP_LIMIT`] as a runaway-loop safety net —
-    /// see [`Vm::run_with_step_limit`] to change that.
+    /// see [`Vm::run_with_step_limit`] to change that. Every local starts at
+    /// `Value::Int(0)` — see [`Vm::run_with_args`] to seed them instead.
     pub fn run(&mut self, program: &Program) -> Result<Option<Value>, VmError> {
         self.run_with_step_limit(program, DEFAULT_STEP_LIMIT)
     }
@@ -51,16 +52,49 @@ impl Vm {
     /// Same as [`Vm::run`], with an explicit cap on the number of
     /// instructions executed before giving up with
     /// [`VmError::StepLimitExceeded`].
-    ///
-    /// Transparently skips state-dependent fluff bits if `program` carries
-    /// any (see `docs/gindema-vm.md`'s `fluff.rs` section) — nothing about
-    /// running a fluffed program looks different from the caller's side.
     pub fn run_with_step_limit(
         &mut self,
         program: &Program,
         step_limit: u64,
     ) -> Result<Option<Value>, VmError> {
-        let mut locals = vec![Value::Int(0); program.local_count() as usize];
+        self.run_with_args(program, &[], step_limit)
+    }
+
+    /// Same as [`Vm::run_with_step_limit`], but `args` seeds the program's
+    /// locals before it starts: `args[i]` becomes the initial value of local
+    /// slot `i`, for every slot `args` has a value for. Any remaining slot
+    /// (`args` shorter than [`Program::local_count`], including the empty
+    /// slice [`Vm::run`]/[`Vm::run_with_step_limit`] pass) starts at
+    /// `Value::Int(0)`, exactly as before this existed.
+    ///
+    /// This is how a caller — gindema-ffi's C ABI, in particular — passes
+    /// real inputs into a program instead of only ever running it against
+    /// whatever constants were compiled into it: a program meant to be
+    /// called like a function declares one local per parameter and reads
+    /// them with `LoadLocal` at the slots `args` fills.
+    ///
+    /// Errors with [`VmError::TooManyArgs`] if `args` has more values than
+    /// the program has locals — this is almost certainly the wrong program
+    /// or the wrong argument list, not something to silently truncate.
+    ///
+    /// Transparently skips state-dependent fluff bits if `program` carries
+    /// any (see `docs/gindema-vm.md`'s `fluff.rs` section) — nothing about
+    /// running a fluffed program looks different from the caller's side.
+    pub fn run_with_args(
+        &mut self,
+        program: &Program,
+        args: &[Value],
+        step_limit: u64,
+    ) -> Result<Option<Value>, VmError> {
+        let local_count = program.local_count() as usize;
+        if args.len() > local_count {
+            return Err(VmError::TooManyArgs {
+                given: args.len(),
+                local_count,
+            });
+        }
+        let mut locals = vec![Value::Int(0); local_count];
+        locals[..args.len()].copy_from_slice(args);
         let mut reader = BitReader::new(&program.code);
         let mut steps: u64 = 0;
 
@@ -207,6 +241,76 @@ mod tests {
 
         let mut vm = Vm::new();
         assert_eq!(vm.run(&program).unwrap(), Some(Value::Int(10)));
+    }
+
+    #[test]
+    fn run_with_args_seeds_locals_the_caller_passes() {
+        // local 0 + local 1, with both supplied as arguments rather than compiled in.
+        let mut b = ProgramBuilder::new(2);
+        b.load_local(0).load_local(1).add().halt();
+        let program = b.build().unwrap();
+
+        let mut vm = Vm::new();
+        let result = vm
+            .run_with_args(
+                &program,
+                &[Value::Int(7), Value::Int(35)],
+                DEFAULT_STEP_LIMIT,
+            )
+            .unwrap();
+        assert_eq!(result, Some(Value::Int(42)));
+    }
+
+    #[test]
+    fn run_with_args_zero_fills_locals_past_the_given_args() {
+        // local 0 (given) + local 1 (not given, must default to 0, same as run()'s own behaviour).
+        let mut b = ProgramBuilder::new(2);
+        b.load_local(0).load_local(1).add().halt();
+        let program = b.build().unwrap();
+
+        let mut vm = Vm::new();
+        let result = vm
+            .run_with_args(&program, &[Value::Int(9)], DEFAULT_STEP_LIMIT)
+            .unwrap();
+        assert_eq!(result, Some(Value::Int(9)));
+    }
+
+    #[test]
+    fn run_with_args_rejects_more_args_than_locals() {
+        let program = ProgramBuilder::new(1).halt().build().unwrap();
+        let mut vm = Vm::new();
+        let err = vm
+            .run_with_args(
+                &program,
+                &[Value::Int(1), Value::Int(2)],
+                DEFAULT_STEP_LIMIT,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            VmError::TooManyArgs {
+                given: 2,
+                local_count: 1
+            }
+        );
+    }
+
+    #[test]
+    fn run_and_run_with_step_limit_still_zero_fill_every_local() {
+        // run()/run_with_step_limit() are now run_with_args(..., &[], ...) under the hood --
+        // confirm that is still exactly the old all-zero-locals behaviour, not a regression.
+        let mut b = ProgramBuilder::new(1);
+        b.load_local(0).halt();
+        let program = b.build().unwrap();
+
+        let mut vm = Vm::new();
+        assert_eq!(vm.run(&program).unwrap(), Some(Value::Int(0)));
+        let mut vm2 = Vm::new();
+        assert_eq!(
+            vm2.run_with_step_limit(&program, DEFAULT_STEP_LIMIT)
+                .unwrap(),
+            Some(Value::Int(0))
+        );
     }
 
     #[test]

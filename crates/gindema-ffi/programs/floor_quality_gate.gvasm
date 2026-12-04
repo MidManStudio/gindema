@@ -1,0 +1,84 @@
+; floor_quality_gate.gvasm
+; Ported, bit-for-bit, from Tower of Babylon's src/dungeon/dungeon_generator.c:
+; MeetsTargets() inlined with RouteMinFor(). Inputs (locals 0-3) are exactly
+; the C function's own inputs; output is 1 (meets targets) or 0 (does not).
+;
+; Constants below (52, 45, 7, 6, 55, 90, 100, 2) are that file's own
+; ROUTE_MIN / MAP_HEIGHT / WALKABLE_MIN_PCT / WALKABLE_MAX_PCT and the
+; literals in its formulas -- see docs/gindema-vm.md's note on this file
+; for why they are written as plain numbers, not named constants (the
+; assembler has no #define; the C source is the one source of truth for
+; what they mean, this file only needs to match its arithmetic exactly).
+;
+; C, for reference (dungeon_generator.c):
+;   routeMin  = 52 + (h - 45) * 7 / 6
+;   hallArea  = (w - 2) * (h - 2)
+;   return pathLength >= routeMin
+;       && openTiles * 100 >= 55 * hallArea
+;       && openTiles * 100 <= 90 * hallArea
+
+.locals 6
+; local 0 = pathLength (arg)
+; local 1 = openTiles  (arg)
+; local 2 = w          (arg)
+; local 3 = h          (arg)
+; local 4 = hallArea   (computed)
+; local 5 = routeMin   (computed)
+
+    ; hallArea = (w - 2) * (h - 2)
+    load_local 2
+    load_const 2
+    sub
+    load_local 3
+    load_const 2
+    sub
+    mul
+    store_local 4
+
+    ; routeMin = 52 + (h - 45) * 7 / 6
+    load_const 52
+    load_local 3
+    load_const 45
+    sub
+    load_const 7
+    mul
+    load_const 6
+    div
+    add
+    store_local 5
+
+    ; check 1: pathLength >= routeMin, i.e. fail when pathLength < routeMin
+    load_local 0
+    load_local 5
+    lt
+    jump_if_false check2
+    load_const 0
+    jump end
+check2:
+    ; check 2: openTiles*100 >= 55*hallArea, i.e. fail when openTiles*100 < 55*hallArea
+    load_local 1
+    load_const 100
+    mul
+    load_const 55
+    load_local 4
+    mul
+    lt
+    jump_if_false check3
+    load_const 0
+    jump end
+check3:
+    ; check 3: openTiles*100 <= 90*hallArea, i.e. fail when 90*hallArea < openTiles*100
+    load_const 90
+    load_local 4
+    mul
+    load_local 1
+    load_const 100
+    mul
+    lt
+    jump_if_false pass
+    load_const 0
+    jump end
+pass:
+    load_const 1
+end:
+    halt

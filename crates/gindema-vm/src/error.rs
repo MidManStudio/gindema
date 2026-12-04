@@ -51,6 +51,14 @@ pub enum VmError {
     /// [`crate::BuildError::ProgramTooLarge`] enforces at build time, hit
     /// here instead because the growth happens after building.
     ProgramTooLarge,
+    /// [`crate::Vm::run_with_args`] was given more argument values than the
+    /// program has local slots to receive them in.
+    TooManyArgs {
+        /// How many argument values were given.
+        given: usize,
+        /// How many local slots the program actually declares.
+        local_count: usize,
+    },
 }
 
 impl fmt::Display for VmError {
@@ -67,6 +75,10 @@ impl fmt::Display for VmError {
             Self::Bits(e) => write!(f, "malformed bytecode stream: {e}"),
             Self::InvalidJumpTarget(t) => write!(f, "jump target {t} matches no instruction"),
             Self::ProgramTooLarge => write!(f, "program exceeds a 32-bit jump target range"),
+            Self::TooManyArgs { given, local_count } => write!(
+                f,
+                "{given} argument(s) given but the program only has {local_count} local slot(s)"
+            ),
         }
     }
 }

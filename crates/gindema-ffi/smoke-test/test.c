@@ -175,14 +175,72 @@ static void check_container(void) {
     free(archive);
 }
 
+static void check_vm(void) {
+    printf("-- vm (running a real gindema-cli assemble fixture) --\n");
+    /* fixture_floor_quality_gate.gvm was built with:
+     *   gindema-cli assemble programs/floor_quality_gate.gvasm fixture_floor_quality_gate.gvm
+     * It takes 4 args (pathLength, openTiles, w, h) and returns 1 if a
+     * Tower of Babylon floor layout with those stats meets the game's own
+     * acceptance targets, 0 if not -- see that .gvasm file's own header
+     * comment for the exact C it ports. */
+    FILE *f = fopen("fixture_floor_quality_gate.gvm", "rb");
+    CHECK(f != NULL, "fixture_floor_quality_gate.gvm opens");
+    if (!f) {
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *bytes = malloc((size_t)size);
+    fread(bytes, 1, (size_t)size, f);
+    fclose(f);
+
+    GindemaVmProgram *program = NULL;
+    CHECK(gindema_vm_program_load(bytes, (size_t)size, &program) == GINDEMA_OK && program != NULL,
+          "the fixture program loads");
+    CHECK(gindema_vm_program_local_count(program) == 6, "it reports 6 local slots");
+
+    /* w=h=45: hallArea=1849, so the walkable band is [1017, 1664] open
+     * tiles and the minimum path is 52 -- matches tests/floor_quality_gate.rs. */
+    int64_t result = -1;
+    const int64_t good_args[] = {60, 1200, 45, 45};
+    CHECK(gindema_vm_run_i64(program, good_args, 4, &result) == GINDEMA_OK && result == 1,
+          "a floor with a long enough path and enough open space meets the targets");
+
+    const int64_t short_path_args[] = {0, 1200, 45, 45};
+    CHECK(gindema_vm_run_i64(program, short_path_args, 4, &result) == GINDEMA_OK && result == 0,
+          "too short a path fails even with good coverage");
+
+    const int64_t too_few_args[] = {60, 1200};
+    CHECK(gindema_vm_run_i64(program, too_few_args, 2, &result) == GINDEMA_OK && result == 0,
+          "fewer args than locals zero-fills the rest rather than erroring");
+
+    int64_t too_many_args[7];
+    for (int i = 0; i < 7; i++) {
+        too_many_args[i] = 0;
+    }
+    CHECK(gindema_vm_run_i64(program, too_many_args, 7, &result) == GINDEMA_VM_TOO_MANY_ARGS,
+          "more args than locals is reported, not truncated or overrun");
+
+    GindemaVmProgram *bad = NULL;
+    const uint8_t garbage[] = {0xFF, 0xFF, 0xFF, 0xFF};
+    CHECK(gindema_vm_program_load(garbage, sizeof(garbage), &bad) == GINDEMA_VM_INVALID_PROGRAM,
+          "garbage bytes are refused, not parsed into nonsense");
+
+    gindema_vm_program_free(program);
+    gindema_vm_program_free(NULL); /* must not crash */
+    free(bytes);
+}
+
 int main(void) {
-    printf("gindema smoke test (C, real gindema-guard and gindema-container)\n");
+    printf("gindema smoke test (C, real gindema-guard, gindema-container and gindema-vm)\n");
     check_guard_state();
     check_timing_window();
     check_watch();
     check_guarded_values();
     check_checksum();
     check_container();
+    check_vm();
     printf("%d/%d checks passed\n", g_checks - g_failed, g_checks);
     return g_failed == 0 ? 0 : 1;
 }

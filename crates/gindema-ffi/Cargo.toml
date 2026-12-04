@@ -4,7 +4,7 @@ version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
-description = "C ABI over gindema-guard and gindema-container, for a native game written in C, C#, or anything else that links a C library."
+description = "C ABI over gindema-guard, gindema-container and gindema-vm, for a native game written in C, C#, or anything else that links a C library."
 publish = false
 
 # One consolidated library, not one per protection-core crate, deliberately:
@@ -20,6 +20,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 gindema-common = { path = "../gindema-common" }
 gindema-guard = { path = "../gindema-guard" }
 gindema-container = { path = "../gindema-container" }
+gindema-vm = { path = "../gindema-vm" }
 # Only to get a ContainerKey's raw bytes back out via to_base64 -- see
 # container_ffi.rs's key_to_bytes. Same version gindema-container itself
 # pins.

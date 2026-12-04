@@ -1,6 +1,7 @@
 /*
- * gindema.h -- C ABI over gindema-guard (runtime anti-tamper) and
- * gindema-container (encrypted asset reading).
+ * gindema.h -- C ABI over gindema-guard (runtime anti-tamper),
+ * gindema-container (encrypted asset reading) and gindema-vm (running a
+ * compiled program's bytecode with real inputs).
  *
  * Hand-written to match crates/gindema-ffi/src/ (lib.rs, status.rs,
  * guard_ffi.rs, container_ffi.rs) exactly, the same way
@@ -49,6 +50,12 @@ extern "C" {
 #define GINDEMA_INVALID_ASSET_ID      -25 /* no slot holds the requested asset order */
 #define GINDEMA_DECRYPT_FAILED        -26 /* wrong key, or corrupted/tampered archive */
 #define GINDEMA_DECOMPRESS_FAILED     -27 /* corrupted archive, most likely */
+
+#define GINDEMA_VM_INVALID_PROGRAM     -28 /* bytes didn't parse as a gindema-vm Program */
+#define GINDEMA_VM_TOO_MANY_ARGS       -29 /* more args given than the program has local slots */
+#define GINDEMA_VM_STEP_LIMIT_EXCEEDED -30 /* the program ran too many instructions */
+#define GINDEMA_VM_PROGRAM_ERROR       -31 /* the program itself was invalid while running */
+#define GINDEMA_VM_NO_RESULT           -32 /* halted with no i64-compatible value on the stack */
 
 /* =======================================================================
  * gindema-guard: runtime anti-tamper primitives for a game's own native
@@ -223,6 +230,49 @@ int64_t gindema_container_read_asset(
 /* Frees a container reader. Safe to call with NULL. `reader` must not be
  * used again afterward. */
 void gindema_container_free(GindemaContainerReader *reader);
+
+/* =======================================================================
+ * gindema-vm: running a compiled program's bytecode (gindema-cli assemble,
+ * or ProgramBuilder) with real inputs. Generic on purpose -- this header
+ * declares no particular program; which routine a game protects this way
+ * is the integrator's own choice. See docs/gindema-ffi.md's "vm_ffi.rs"
+ * section, and Tower of Babylon's own docs/dungeon.md for a worked example
+ * (its floor-layout quality gate).
+ * ======================================================================= */
+
+typedef struct GindemaVmProgram GindemaVmProgram;
+
+/* Parses data[0..data_len) (gindema_vm::Program::to_bytes's, or
+ * `gindema-cli assemble`'s, output) into a program and writes a handle to
+ * *out. *out is left untouched on any failure (GINDEMA_NULL_POINTER if
+ * data or out is NULL; GINDEMA_VM_INVALID_PROGRAM if the bytes don't
+ * parse). Free the handle with gindema_vm_program_free. */
+int gindema_vm_program_load(const uint8_t *data, size_t data_len, GindemaVmProgram **out);
+
+/* How many local slots `program` declares -- the most i64 values a call to
+ * gindema_vm_run_i64 against it can usefully pass. 0 if `program` is
+ * NULL. */
+int32_t gindema_vm_program_local_count(const GindemaVmProgram *program);
+
+/* Runs `program` with args[0..args_len) seeding its locals (args[i]
+ * becomes local slot i; any slot past args_len starts at 0) and writes
+ * whatever is left on top of the stack to *out as an i64 (a boolean
+ * result becomes 0/1). args may be NULL only when args_len is 0.
+ * GINDEMA_VM_TOO_MANY_ARGS if args_len exceeds the program's own local
+ * count; GINDEMA_VM_STEP_LIMIT_EXCEEDED if it ran too long;
+ * GINDEMA_VM_PROGRAM_ERROR for any other problem running it;
+ * GINDEMA_VM_NO_RESULT if it halted without an i64-compatible value on
+ * top of the stack. */
+int gindema_vm_run_i64(
+    const GindemaVmProgram *program,
+    const int64_t *args,
+    size_t args_len,
+    int64_t *out
+);
+
+/* Frees a program. Safe to call with NULL. `program` must not be used
+ * again afterward. */
+void gindema_vm_program_free(GindemaVmProgram *program);
 
 #ifdef __cplusplus
 }

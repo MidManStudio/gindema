@@ -130,7 +130,9 @@ and a full `to_bytes`/`from_bytes` round trip of an assembled program.
 `InvalidConstIndex(u16)`, `InvalidLocalSlot(u8)`, `StepLimitExceeded`, and
 `Bits(BitsError)` for a malformed/truncated bytecode stream (as opposed to a
 well-formed stream with a semantically invalid operand, which gets its own
-specific variant). `From<BitsError> for VmError` so the interpreter loop can
+specific variant), and `TooManyArgs { given, local_count }` for
+`Vm::run_with_args` being given more argument values than the program has
+local slots for. `From<BitsError> for VmError` so the interpreter loop can
 use `?` directly on `BitReader` calls.
 
 ### `value.rs`
@@ -403,9 +405,20 @@ very end still resolving; the 16-bit constant-pool index limit being
 enforced (`TooManyConstants`).
 
 ### `vm.rs`
-**What it does:** `Vm` (holds just the value stack between runs — a fresh,
-zeroed local-slot array is allocated per `run` call, sized from the
-`Program`), `DEFAULT_STEP_LIMIT` (10,000,000), `run`/`run_with_step_limit`.
+**What it does:** `Vm` (holds just the value stack between runs — a fresh
+local-slot array is allocated per run, sized from the `Program`),
+`DEFAULT_STEP_LIMIT` (10,000,000), `run`/`run_with_step_limit`/
+`run_with_args`. `run_with_args(program, args, step_limit)` is the one
+that actually does the work — `run`/`run_with_step_limit` are both just
+`run_with_args(program, &[], ...)` now, so a caller who never passes
+arguments sees no change at all (confirmed with a dedicated test, not
+assumed). `args[i]` seeds local slot `i`; any slot past the end of `args`
+still starts at `Value::Int(0)`, same as before this existed. This is how
+a program gets called like a function with real runtime inputs instead of
+only ever running against whatever constants were compiled into it — see
+`gindema-ffi`'s `vm_ffi.rs` and its `floor_quality_gate.gvasm`, the first
+real use. More args than the program has locals is `VmError::TooManyArgs`,
+not a silent truncation.
 The interpreter loop decodes one instruction at a time from a `BitReader`
 over the program's `code`, dispatches on `OpCode`, and for `Jump`/
 `JumpIfFalse` calls `BitReader::seek_to_bit` directly to the (already fully
@@ -482,6 +495,20 @@ rather than panicking (not just one hand-picked truncation point).
 - No functions or calls — no call stack, no `Call`/`Return` opcodes. Every
   program is one flat instruction stream.
 - No strings, arrays, or heap objects — `Value` is `Int`/`Float`/`Bool` only.
+- No bitwise or wrapping-arithmetic opcodes — `Add`/`Mul` error on
+  overflow rather than wrap, which is correct for everyday game-logic
+  arithmetic but rules out porting anything (a hash function, a PCG-style
+  RNG) that relies on defined unsigned overflow.
+- Together, the three limits above are specifically what block protecting
+  a real structural algorithm (loops over an array, calling a helper
+  function, a seeded RNG) rather than one self-contained formula —
+  `docs/gindema-vm-v2-plan.md` is the real, concrete plan for closing
+  them, written against an actual target (Tower of Babylon's own floor
+  generator) rather than hypothetically. Nothing in that plan is built
+  yet; `run_with_args` (below) is the one piece of groundwork for it
+  that *is* built, because the first real `gindema-vm` use
+  (`floor_quality_gate.gvasm`, see `gindema-ffi`'s docs) needed it
+  regardless of anything bigger.
 - No disassembler — `assemble` goes one way (text to `Program`); `decode_program`
   gives the structural half of a disassembler back (a `Program` to a
   decoded instruction list), but nothing here prints readable assembly
@@ -508,15 +535,15 @@ rather than panicking (not just one hand-picked truncation point).
 ## CI and Workflows
 
 See `.github/workflows/ci.yml` (workspace-wide, workflow_dispatch only).
-`cargo test -p gindema-vm` runs 75 unit tests + 2 doctests (up from 58 + 2:
-5 new in `decode.rs`, 9 new in `fluff.rs`, 3 new in `serialize.rs`'s own
-tests for the format change); `cargo clippy -p gindema-vm --all-targets --
--D warnings` and `cargo fmt -p gindema-vm -- --check` are both clean.
-Verified in the sandbox on Rust 1.100. This crate was part of the
-workspace-wide `cargo test`/`clippy`/`fmt` that `ci.yml` ran successfully
-on the real GitHub Actions runner at commit `f8e0115` (189 tests) — that
-confirmation predates this session's `decode.rs`/`fluff.rs` work, which is
-sandbox-verified only so far; see the root `README.md`/`CHANGELOG.md`.
+`cargo test -p gindema-vm` runs 79 unit tests + 2 doctests (up from 75 + 2:
+4 new in `vm.rs` for `run_with_args`); `cargo clippy -p gindema-vm
+--all-targets -- -D warnings` and `cargo fmt -p gindema-vm -- --check` are
+both clean. Verified in the sandbox on Rust 1.100. This crate was part of
+the workspace-wide `cargo test`/`clippy`/`fmt` that `ci.yml` ran
+successfully on the real GitHub Actions runner most recently at commit
+`3a749e5` (243/245, the 2 failures unrelated to this crate — see
+`gindema-ffi`'s/`mirage-ffmpeg`'s own docs); `run_with_args` postdates
+that run and is sandbox-verified only so far.
 
 ## Fixes and Problems
 
