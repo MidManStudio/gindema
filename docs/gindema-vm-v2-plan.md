@@ -5,15 +5,25 @@
 All of §1-4 below shipped in one pass: `.heap`/`LoadHeap`/`StoreHeap`,
 `Call`/`Return`, and `And`/`Or`/`Xor`/`Shl`/`Shr`/`RotL`/`RotR`/`AddWrap`/
 `MulWrap` all exist now — see `docs/gindema-vm.md`'s "v2:" sections (one
-per gap below) for what actually got built, including two places reality
+per gap below) for what actually got built, including one place reality
 differed from this plan: performance was benchmarked *after* the other
-three were already implemented, not strictly before (see §4's own note);
-and the composability proof (§3's own note) used the published, generic
-PCG32 algorithm, not a re-read of Tower of Babylon's own `fg_rng.h` —
-porting that specific file's actual variant is real work still ahead, not
-done by this pass. The `Value` question in §3 was resolved in favor of
-reusing `Value::Int(i64)`, not a new `Value::UInt`. The rest of this
-document is preserved as written, for the reasoning behind each decision.
+three were already implemented, not strictly before (see §4's own note).
+The `Value` question in §3 was resolved in favor of reusing
+`Value::Int(i64)`, not a new `Value::UInt`. **The composability proof
+(§3's own note) used the published, generic PCG32 algorithm when it was
+first written — a follow-up session then re-cloned Tower of Babylon and
+confirmed, against the real, freshly-compiled `fg_rng.h`, that its
+`FgPcg32_Next` *is* that exact same algorithm** (same `6364136223846793005`
+multiplier, same `18`/`27`/`59` shifts, same xorshift-then-rotate
+structure — confirmed by compiling the real header and running it against
+two real seeds, matching gindema-vm's existing `pcg32_fill.gasm`
+output bit-for-bit both times, not just by reading the two side by side).
+`FgPcg32_Seed`'s own seeding procedure is a different, simpler one than
+the standard PCG reference's (documented as such in `fg_rng.h`'s own
+comment) — but that's outside `pcg32_fill.gasm`'s scope either way, since
+it takes an already-seeded `(state, inc)` pair as input, not a seed to
+derive one from. The rest of this document is preserved as written, for
+the reasoning behind each decision.
 
 ## Why this exists
 `gindema-vm` v1 (this crate as it stands: 17 opcodes, fixed-size locals,
@@ -129,20 +139,22 @@ each other.
 `Value::Int(i64)`** — bitwise and wrapping ops all operate on `Int`'s own
 two's-complement bit pattern (reinterpreted as unsigned for `Shr`
 specifically, which is logical not arithmetic), with no new `Value`
-variant. **Important honesty note:** the composability proof
-(`programs/pcg32_fill.gasm`, cross-checked in
-`tests/pcg32_cross_check.rs`) implements the *standard, published*
-O'Neill PCG32 algorithm, verified against that algorithm's own published
-test vector — it is **not** a re-read-and-port of Tower of Babylon's own
-`fg_rng.h`, which this pass did not revisit. `fg_rng.h` is described
-above as "a custom seeded PCG32", which could mean standard PCG32 with
-custom seeding (in which case the existing cross-check already transfers
-directly) or a genuinely different variant (in which case it doesn't, and
-needs its own cross-check against the real file, the same rigorous way
-`floor_quality_gate.gvasm` was checked against the real `MeetsTargets`).
-Confirming which, and porting the exact real file if it differs, is real
-work still ahead — see `docs/gindema-vm.md`'s "v2: `pcg32_fill.gasm` and
-`pcg32_cross_check.rs`" section for exactly what was and wasn't proven.
+variant. The composability proof (`programs/pcg32_fill.gasm`,
+cross-checked in `tests/pcg32_cross_check.rs`) implements the *standard,
+published* O'Neill PCG32 algorithm, verified against that algorithm's own
+published test vector. **A follow-up session confirmed this is also
+Tower of Babylon's own `fg_rng.h`:** `FgPcg32_Next` uses the identical
+multiplier, shift amounts, and xorshift-then-rotate structure, and running
+the real, freshly-compiled header against two real seeds matched
+`pcg32_fill.gasm`'s output bit-for-bit both times — not a source-reading
+guess. `FgPcg32_Seed` itself (the seed-to-`(state, inc)` step, documented
+in `fg_rng.h` as deliberately simpler than the standard PCG reference's
+own seeding) is outside what was checked here, but also outside
+`pcg32_fill.gasm`'s scope either way: it takes an already-seeded
+`(state, inc)` pair as input. See `docs/gindema-vm.md`'s "v2:
+`pcg32_fill.gasm` and `pcg32_cross_check.rs`" section for what the
+original cross-check proved, and this file's status note at the top for
+the follow-up confirmation against the real header.
 
 ### 4. Performance — has to be measured, not assumed
 Nothing above is worth building if an interpreted 16,384-cell, 8-attempt,
@@ -199,11 +211,14 @@ opcodes via new match arms doesn't change the cost of the ones that
 already existed, which is what a representative hot-loop benchmark mostly
 exercises) — but the discipline of measuring before assuming matters more
 than the exact order, and a future plan of this shape should still measure
-first if there's any real doubt. Two concrete gaps remain, both called out
-above and in `docs/gindema-vm.md`: (1) `fg_rng.h` itself hasn't been
-re-read or cross-checked — only the standard PCG32 algorithm has; (2)
-`gindema-obfuscate`'s flattening pass can't yet handle `Call`/`Return`.
-Wiring any of this into Tower of Babylon's actual `dungeon_generator.c` —
-the whole reason this plan exists — hasn't been attempted; that's its own
-future session's work, grounded in a fresh read of that file the same way
-the quality gate's own wiring was.
+first if there's any real doubt. One gap flagged here originally has
+since closed: a follow-up session re-cloned Tower of Babylon and confirmed
+`fg_rng.h`'s `FgPcg32_Next` against the real, freshly-compiled header
+(two real seeds, bit-for-bit matches both times) — see the status note at
+the top. One concrete gap remains, called out above and in
+`docs/gindema-vm.md`: `gindema-obfuscate`'s flattening pass can't yet
+handle `Call`/`Return`. Wiring any of this into Tower of Babylon's actual
+`dungeon_generator.c` — the whole reason this plan exists — hasn't been
+attempted; that's its own future session's work, grounded in a fresh read
+of that file the same way the quality gate's own wiring was, though the
+RNG piece of that work now has one less open question to resolve first.
