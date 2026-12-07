@@ -64,6 +64,15 @@ pub enum Command {
         key: String,
         output_dir: PathBuf,
     },
+    /// Loads a program and runs it `iterations` times, reporting wall time,
+    /// runs/second, and (via [`gindema_vm::Vm::last_step_count`])
+    /// instructions/second — gindema-vm's own throughput, on whatever
+    /// machine this runs on, for whatever program is handed to it.
+    Bench {
+        input: PathBuf,
+        iterations: u64,
+        args: Vec<i64>,
+    },
     /// `--help`, `help`, or no arguments at all.
     Help,
 }
@@ -125,6 +134,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, ArgsError> {
             .map(|(source, output)| Command::Assemble { source, output }),
         "pack" => parse_pack(rest),
         "unpack" => parse_unpack(rest),
+        "bench" => parse_bench(rest),
         other => Err(err(format!("unknown subcommand '{other}' (try 'help')"))),
     }
 }
@@ -199,6 +209,52 @@ fn parse_unpack(rest: &[String]) -> Result<Command, ArgsError> {
         key,
         output_dir: PathBuf::from(output_dir),
     })
+}
+
+fn parse_bench(rest: &[String]) -> Result<Command, ArgsError> {
+    let mut positionals = Vec::new();
+    let mut iterations = 1u64;
+    let mut args: Vec<i64> = Vec::new();
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--iterations" => iterations = parse_u64_flag(&mut iter, "--iterations")?,
+            "--args" => {
+                let text = iter.next().ok_or_else(|| err("--args needs a value"))?;
+                args = parse_i64_list(text)?;
+            }
+            _ if arg.starts_with("--") => {
+                return Err(err(format!("unknown flag '{arg}' for 'bench'")))
+            }
+            path => positionals.push(path),
+        }
+    }
+    let [input] = positionals.as_slice() else {
+        return Err(err("'bench' needs exactly one program file path"));
+    };
+    if iterations == 0 {
+        return Err(err("--iterations must be at least 1"));
+    }
+    Ok(Command::Bench {
+        input: PathBuf::from(input),
+        iterations,
+        args,
+    })
+}
+
+/// Parses `--args`' comma-separated `i64` list (e.g. `5,-3,0`); an empty
+/// string parses as an empty list rather than one bogus empty element.
+fn parse_i64_list(text: &str) -> Result<Vec<i64>, ArgsError> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    text.split(',')
+        .map(|part| {
+            part.trim()
+                .parse::<i64>()
+                .map_err(|_| err(format!("--args has a non-number entry: '{part}'")))
+        })
+        .collect()
 }
 
 fn parse_single_path(rest: &[String], name: &str) -> Result<PathBuf, ArgsError> {
@@ -282,7 +338,8 @@ arbitrary gindema-vm assembly text file instead (see docs/gindema-cli.md
 and gindema_vm::assemble for the syntax). 'flatten' and 'fluff' are
 gindema-obfuscate's other two passes, alongside 'remap' -- apply them in
 that order (flatten, then fluff, then remap) for a correct pipeline; see
-docs/gindema-obfuscate.md for why.
+docs/gindema-obfuscate.md for why. 'bench' measures gindema-vm's own
+interpreter throughput on this machine, for any program file.
 
 USAGE:
     gindema-cli demo <output> [--honeypots N] [--seed S]
@@ -294,6 +351,7 @@ USAGE:
     gindema-cli fluff <input> <output> --seed <S>
     gindema-cli pack <output> <input>... [--honeypots N] [--seed S]
     gindema-cli unpack <input> --key <BASE64> <output-dir>
+    gindema-cli bench <input> [--iterations N] [--args i64,i64,...]
     gindema-cli help
 ";
 
@@ -566,6 +624,62 @@ mod tests {
             "unpack".to_string(),
             "archive.gctn".to_string(),
             "out-dir".to_string(),
+        ];
+        assert!(parse_args(&args).is_err());
+    }
+
+    #[test]
+    fn bench_with_just_a_path_defaults_iterations_to_one_and_args_to_empty() {
+        let args = vec!["bench".to_string(), "prog.gvm".to_string()];
+        assert_eq!(
+            parse_args(&args).unwrap(),
+            Command::Bench {
+                input: PathBuf::from("prog.gvm"),
+                iterations: 1,
+                args: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn bench_with_iterations_and_args() {
+        let args = vec![
+            "bench".to_string(),
+            "prog.gvm".to_string(),
+            "--iterations".to_string(),
+            "1000".to_string(),
+            "--args".to_string(),
+            "5,-3,0".to_string(),
+        ];
+        assert_eq!(
+            parse_args(&args).unwrap(),
+            Command::Bench {
+                input: PathBuf::from("prog.gvm"),
+                iterations: 1000,
+                args: vec![5, -3, 0],
+            }
+        );
+    }
+
+    #[test]
+    fn bench_rejects_zero_iterations_and_a_missing_path() {
+        assert!(parse_args(&[
+            "bench".to_string(),
+            "prog.gvm".to_string(),
+            "--iterations".to_string(),
+            "0".to_string()
+        ])
+        .is_err());
+        assert!(parse_args(&["bench".to_string()]).is_err());
+    }
+
+    #[test]
+    fn bench_rejects_a_non_numeric_args_entry() {
+        let args = vec![
+            "bench".to_string(),
+            "prog.gvm".to_string(),
+            "--args".to_string(),
+            "5,oops,0".to_string(),
         ];
         assert!(parse_args(&args).is_err());
     }

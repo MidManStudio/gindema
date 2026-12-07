@@ -12,12 +12,13 @@ use crate::value::Value;
 /// Magic bytes identifying a serialized gindema-vm program file.
 const MAGIC: &[u8; 4] = b"GVMP";
 /// The only format version this crate currently reads or writes. Bumped
-/// from `1` to `2` when `fluff_seed` was added to [`Program`] — see "Fixes
-/// and Problems" in `docs/gindema-vm.md`: a version-1 file is now rejected
-/// with [`SerializeError::UnsupportedVersion`] rather than silently read as
-/// if it had no fluff, since there is no way to tell those two cases apart
-/// from a version-1 file's bytes alone.
-const VERSION: u16 = 2;
+/// from `2` to `3` when `heap_size` was added to [`Program`] (gindema-vm
+/// v2's heap support) — a four-byte field the version-2 layout simply has
+/// no room for, so a version-2 file is rejected with
+/// [`SerializeError::UnsupportedVersion`] the same way a version-1
+/// (pre-fluff) file already was, rather than guessing a heap size of `0`
+/// for it.
+const VERSION: u16 = 3;
 
 const VALUE_TAG_INT: u8 = 0;
 const VALUE_TAG_FLOAT: u8 = 1;
@@ -111,6 +112,7 @@ impl Program {
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.push(self.local_count);
+        out.extend_from_slice(&self.heap_size.to_le_bytes());
         out.extend_from_slice(&self.code_bit_len.to_le_bytes());
 
         // `fluff_seed`: one presence byte, then the seed itself only if
@@ -174,6 +176,7 @@ impl Program {
         }
 
         let local_count = r.u8()?;
+        let heap_size = r.u32_le()?;
         let code_bit_len = r.u64_le()?;
 
         let fluff_seed = match r.u8()? {
@@ -209,6 +212,7 @@ impl Program {
             code_bit_len,
             constants,
             local_count,
+            heap_size,
             opcode_map,
             fluff_seed,
         })
@@ -248,7 +252,9 @@ mod tests {
     fn round_trips_a_remapped_programs_opcode_table_too() {
         let mut raw_values = [0u8; OPCODE_COUNT];
         for (i, v) in raw_values.iter_mut().enumerate() {
-            *v = (63 - i * 3) as u8;
+            // See remap.rs's scrambled_map() for why `63 - i` rather than
+            // `63 - i * 3`.
+            *v = (63 - i) as u8;
         }
         let map = OpcodeMap::from_permutation(raw_values).unwrap();
 
@@ -301,11 +307,11 @@ mod tests {
         b.add_const(Value::Int(0)).unwrap();
         b.halt();
         let mut bytes = b.build().unwrap().to_bytes();
-        // Byte layout: 4 magic + 2 version + 1 local_count + 8 code_bit_len
-        // + 1 fluff-flag (no seed bytes follow it for an unfluffed program)
-        // + OPCODE_COUNT opcode table + 4 constant count = the tag byte of
-        // the first constant comes right after that.
-        let tag_offset = 4 + 2 + 1 + 8 + 1 + OPCODE_COUNT + 4;
+        // Byte layout: 4 magic + 2 version + 1 local_count + 4 heap_size +
+        // 8 code_bit_len + 1 fluff-flag (no seed bytes follow it for an
+        // unfluffed program) + OPCODE_COUNT opcode table + 4 constant count
+        // = the tag byte of the first constant comes right after that.
+        let tag_offset = 4 + 2 + 1 + 4 + 8 + 1 + OPCODE_COUNT + 4;
         bytes[tag_offset] = 99;
         assert_eq!(
             Program::from_bytes(&bytes),
@@ -316,7 +322,7 @@ mod tests {
     #[test]
     fn duplicate_opcode_table_entries_are_rejected() {
         let mut bytes = ProgramBuilder::new(0).halt().build().unwrap().to_bytes();
-        let table_offset = 4 + 2 + 1 + 8 + 1;
+        let table_offset = 4 + 2 + 1 + 4 + 8 + 1;
         bytes[table_offset + 1] = bytes[table_offset];
         assert!(matches!(
             Program::from_bytes(&bytes),
@@ -340,9 +346,36 @@ mod tests {
     }
 
     #[test]
+    fn version_2_the_pre_heap_format_is_now_unsupported() {
+        // Bumped to 3 when `heap_size` was added -- see this file's
+        // `VERSION` doc comment. A version-2 file has no 4-byte heap_size
+        // field at all, so it's rejected rather than guessed at.
+        let mut bytes = ProgramBuilder::new(0).halt().build().unwrap().to_bytes();
+        bytes[4] = 2;
+        bytes[5] = 0;
+        assert_eq!(
+            Program::from_bytes(&bytes),
+            Err(SerializeError::UnsupportedVersion(2))
+        );
+    }
+
+    #[test]
+    fn round_trips_a_programs_nonzero_heap_size() {
+        let mut b = ProgramBuilder::new(0);
+        b.with_heap(12345);
+        b.halt();
+        let original = b.build().unwrap();
+        assert_eq!(original.heap_size(), 12345);
+
+        let restored = Program::from_bytes(&original.to_bytes()).unwrap();
+        assert_eq!(restored.heap_size(), 12345);
+        assert_eq!(original, restored);
+    }
+
+    #[test]
     fn invalid_fluff_flag_byte_is_rejected() {
         let mut bytes = ProgramBuilder::new(0).halt().build().unwrap().to_bytes();
-        let flag_offset = 4 + 2 + 1 + 8;
+        let flag_offset = 4 + 2 + 1 + 4 + 8;
         bytes[flag_offset] = 2;
         assert_eq!(
             Program::from_bytes(&bytes),

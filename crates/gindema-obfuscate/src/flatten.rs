@@ -98,6 +98,16 @@ pub fn flatten_control_flow(program: &Program, seed: u64) -> Result<Program, Obf
     let instrs = decode_program(program)?;
     let end_bit = program.code_bit_len();
 
+    // Call/Return aren't flattenable yet -- see ObfuscateError::UnsupportedOpcode's
+    // own docs for exactly why. Caught up front, before any of the leader/
+    // block analysis below, which would otherwise silently mishandle them.
+    if let Some(instr) = instrs
+        .iter()
+        .find(|i| matches!(i.opcode, OpCode::Call | OpCode::Return))
+    {
+        return Err(ObfuscateError::UnsupportedOpcode(instr.opcode));
+    }
+
     if instrs.is_empty() {
         // Degenerate case: a program with no instructions at all has no
         // control flow to flatten. `ProgramBuilder::new(n).build()` with
@@ -534,6 +544,29 @@ mod tests {
         assert_eq!(
             flatten_control_flow(&original, 1),
             Err(ObfuscateError::TooManyLocals)
+        );
+    }
+
+    #[test]
+    fn a_program_containing_call_is_rejected_not_silently_mishandled() {
+        let mut b = ProgramBuilder::new(0);
+        let top = b.new_label();
+        b.place_label(top);
+        b.call(top);
+        b.halt();
+        let original = b.build().unwrap();
+        assert_eq!(
+            flatten_control_flow(&original, 1),
+            Err(ObfuscateError::UnsupportedOpcode(OpCode::Call))
+        );
+    }
+
+    #[test]
+    fn a_program_containing_return_is_rejected_not_silently_mishandled() {
+        let original = ProgramBuilder::new(0).ret().build().unwrap();
+        assert_eq!(
+            flatten_control_flow(&original, 1),
+            Err(ObfuscateError::UnsupportedOpcode(OpCode::Return))
         );
     }
 }

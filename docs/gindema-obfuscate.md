@@ -85,13 +85,26 @@ section above for the pipeline order those tests check.
 
 ### `opcode_remap.rs`
 **What it does:** `random_raw_values` — a partial Fisher-Yates shuffle of a
-64-slot pool, taking the first `OPCODE_COUNT` (17) slots as the new raw
-value for each of `OpCode::ALL`'s opcodes, in order. By construction this
-always produces `OPCODE_COUNT` pairwise-distinct values each `< 64` — so
+64-slot pool, taking the first `OPCODE_COUNT` (30, up from 17 — see
+`docs/gindema-vm.md`'s v2 notes) slots as the new raw value for each of
+`OpCode::ALL`'s opcodes, in order. By construction this always produces
+`OPCODE_COUNT` pairwise-distinct values each `< 64` — so
 `random_opcode_map`'s call to `OpcodeMap::from_permutation` is backed by an
 `.expect(...)` with the invariant spelled out, not a propagated error:
 there is no permutation this function can hand it that
-`from_permutation` would reject.
+`from_permutation` would reject. `OPCODE_COUNT` growing needed no change
+here at all — this function was already written generically against the
+constant, not a hardcoded `17`.
+
+**v2: `ObfuscateError::UnsupportedOpcode(OpCode)`** — a new variant, added
+for `flatten.rs`'s `Call`/`Return` rejection; see that section below for
+why. Unrelated to opcode remapping itself (`remap_opcodes` has no trouble
+with `Call`/`Return` at all — see its own note in
+`docs/gindema-vm.md`'s `remap.rs` section: remapping only ever touches
+*which number means which opcode*, never operand values, so a `Call`'s
+jump-target operand passes through completely unchanged). Defined here
+because this is where `ObfuscateError` itself lives, not because this
+file's own function needed it.
 
 `remap_opcodes(program, seed)` is the actual entry point: builds a random
 map from `seed`, calls `gindema_vm::remap_program`, and returns the result
@@ -203,7 +216,31 @@ not an error: `ProgramBuilder::new(n).build()` with nothing ever emitted
 produces exactly this, and flattening it just returns an equally empty
 program with the same local count — there's no control flow to flatten.
 
-**Tests:** inline, 12. Straight-line code, an if/else actually taking the
+**v2: `Call`/`Return` are refused outright, not flattened — a deliberate
+scope boundary, not an oversight caught too late.** This function's whole
+approach is "rebuild every jump as a fresh id-and-dispatch pair, using
+each target's *original* bit offset reinterpreted against the *new*,
+rebuilt stream's own leader/block structure." That's correct for `Jump`/
+`JumpIfFalse`, whose targets are static and known at flatten time. `Call`'s
+target is equally static, but naively treating it like `Jump` would still
+be wrong: `Call` isn't a "go here and never come back" transfer, it's "go
+here, then come back to right after this instruction" — a relationship
+the leader/terminator model above has no representation for at all, since
+every `Terminator` it knows about ends a block's flow permanently (`Goto`,
+`Branch`, `Halt`). `Return`'s target is worse than merely unmodeled: it
+isn't static in the first place, so there's no bit offset to even attempt
+rebuilding against. Teaching this pass to handle both correctly would mean
+representing "comes back here" as its own kind of edge throughout the
+leader/block/dispatcher pipeline, which is a real extension to the
+algorithm, not a bug fix. Checked for and rejected
+(`ObfuscateError::UnsupportedOpcode`) the moment either opcode is found in
+the decoded instruction list, before any leader/block analysis runs, so a
+program using them fails loudly and immediately rather than producing
+bytecode that happens to jump to the wrong place the first time it's
+actually run.
+
+**Tests:** inline, 14 (up from 12: the 2 new `Call`/`Return` rejection
+tests below). Straight-line code, an if/else actually taking the
 constant-`false` path, a second if/else actually taking the constant-`true`
 path (so the `Branch` terminator's `on_true` arm is exercised directly,
 not only incidentally via the loop test), and a real counting loop
@@ -214,6 +251,9 @@ a row still produces a correct program; the same seed is byte-for-byte
 deterministic, different seeds usually differ; flattening reserves exactly
 one more local than the input; an already-maximal local count is rejected
 without overflowing; an empty program flattens to an equally empty one.
+**v2:** a program containing `Call` is rejected with
+`ObfuscateError::UnsupportedOpcode(OpCode::Call)`, not silently
+mishandled; same for a bare `Return`.
 
 ### `fluff.rs`
 **What it does:** `obfuscate_with_fluff(&Program, seed: u64) ->
@@ -265,7 +305,8 @@ deterministic.
 - **Remap strength:** `SplitMix64` plus modulo-biased sampling is explicitly
   not cryptographic — see `gindema_common::SplitMix64`'s own note. The
   opcode space is also small
-  (17 opcodes into 64 slots): a determined attacker with the published
+  (30 opcodes into 64 slots, up from 17 — still small, though less so):
+  a determined attacker with the published
   `gindema-cli` binary in hand and some patience could plausibly recover
   the mapping by correlating decoded behavior against known-good test
   inputs, especially with no decoding-side obfuscation (the bullet above)
@@ -299,21 +340,46 @@ deterministic.
   discards them, which `lib.rs`'s own composability tests confirm is at
   least *correct* (the program still runs right) even though it isn't
   what a caller doing that probably intended.
+- **v2: flattening can't handle `Call`/`Return` yet** — see `flatten.rs`'s
+  own section above for exactly why (a `Call`'s "come back here after"
+  relationship and a `Return`'s dynamic destination have no representation
+  in the current leader/block/dispatcher model). A program using
+  subroutines can be opcode-remapped and fluffed, just not flattened,
+  until this pass is extended to understand them — real future work, not
+  a design decision never to pursue it.
 
 ## CI and Workflows
 
 See `.github/workflows/ci.yml` (workspace-wide, workflow_dispatch only).
-`cargo test -p gindema-obfuscate` runs 22 unit tests + 4 doctests (up from
-11 + 2: 12 new in `flatten.rs`, 2 new in `fluff.rs`, 2 new in `lib.rs`'s
-composability test module, 2 new doctests for the two new passes); `cargo
-clippy -p gindema-obfuscate --all-targets -- -D warnings` and `cargo fmt -p
-gindema-obfuscate -- --check` are both clean. Verified in the sandbox on
-Rust 1.100 — not yet confirmed on the real GitHub Actions runner (that
-confirmation at commit `f8e0115` predates this session's flattening/fluff
-work; see the root `README.md`/`CHANGELOG.md`).
+`cargo test -p gindema-obfuscate` runs 24 unit tests + 4 doctests (up from
+22 + 4: the 2 new `Call`/`Return` rejection tests in `flatten.rs` above);
+`cargo clippy -p gindema-obfuscate --all-targets -- -D warnings` and `cargo
+fmt -p gindema-obfuscate -- --check` are both clean. Verified in the
+sandbox on Rust 1.100 — not yet confirmed on the real GitHub Actions
+runner (that confirmation at commit `f8e0115` predates this session's
+flattening/fluff work and this one's v2 addition; see the root
+`README.md`/`CHANGELOG.md`).
 
 ## Fixes and Problems
 
+- **Real correctness hazard, v2, caught before any program could trigger
+  it:** the moment `gindema-vm` gained `Call`/`Return`, `flatten_control_flow`
+  became silently wrong for any program containing either — it would have
+  copied `Call`'s jump-target operand through unexamined (meaningless
+  after a full rebuild, since the operand is an absolute bit offset into
+  the *original* stream) and treated `Return` as an ordinary, non-control-
+  transferring instruction (since it matches none of the opcodes this
+  pass's leader/terminator logic specifically looks for), producing
+  bytecode that jumps to the wrong place or simply falls through where it
+  should have returned. No test failure surfaced this — it was found by
+  tracing through what the existing leader-discovery and terminator-
+  classification code actually does with an opcode it has no case for,
+  rather than assuming the existing logic would naturally extend to cover
+  it. Fixed by rejecting both opcodes outright with a new
+  `ObfuscateError::UnsupportedOpcode`, checked before any leader/block
+  analysis runs — a real fix for the silent-corruption risk; actually
+  teaching this pass to flatten subroutines correctly is still open (see
+  "Known limits" above).
 - **The real design problem this session, solved in `gindema-vm` rather
   than here:** state-dependent decoding's first design that comes to
   mind — a fluff length per sequential instruction *index*, drawn from one

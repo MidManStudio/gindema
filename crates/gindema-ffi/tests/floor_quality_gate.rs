@@ -34,14 +34,21 @@ fn run_quality_gate(path_length: i64, open_tiles: i64, w: i64, h: i64) -> i64 {
     let bytes = program.to_bytes();
 
     let mut handle = std::ptr::null_mut();
+    // SAFETY: `bytes` is a valid slice for its own length, and `&mut handle`
+    // is valid for one pointer write, per `gindema_vm_program_load`'s contract.
     let load_status = unsafe { gindema_vm_program_load(bytes.as_ptr(), bytes.len(), &mut handle) };
     assert_eq!(load_status, 0, "gindema_vm_program_load failed");
 
     let args = [path_length, open_tiles, w, h];
     let mut out: i64 = -1;
+    // SAFETY: `handle` is the live value `gindema_vm_program_load` just
+    // returned, `args` is valid for its own length, and `&mut out` is valid
+    // for one i64 write, per `gindema_vm_run_i64`'s contract.
     let run_status = unsafe { gindema_vm_run_i64(handle, args.as_ptr(), args.len(), &mut out) };
     assert_eq!(run_status, 0, "gindema_vm_run_i64 failed");
 
+    // SAFETY: `handle` is still the same live value, used here for the last
+    // time, per `gindema_vm_program_free`'s contract.
     unsafe { gindema_vm_program_free(handle) };
     out
 }

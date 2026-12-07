@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use gindema_vm::{remap_program, BuildError, OpcodeMap, Program, VmError, OPCODE_COUNT};
+use gindema_vm::{remap_program, BuildError, OpCode, OpcodeMap, Program, VmError, OPCODE_COUNT};
 
 use gindema_common::SplitMix64;
 
@@ -33,6 +33,19 @@ pub enum ObfuscateError {
     /// input program declared, and the input already declared the maximum
     /// a `u8` count allows (255).
     TooManyLocals,
+    /// [`crate::flatten_control_flow`] found [`OpCode::Call`] or
+    /// [`OpCode::Return`] in the program. Flattening rebuilds every jump as
+    /// "set state, jump back to the dispatcher" using each target's
+    /// *original* bit offset reinterpreted in the *new*, flattened stream —
+    /// correct for [`OpCode::Jump`]/[`OpCode::JumpIfFalse`], whose targets
+    /// are static, but `Call`'s target would end up pointing at the wrong
+    /// place after rebuilding, and `Return`'s real destination isn't static
+    /// at all (it's whatever return address the matching `Call` pushed at
+    /// run time — see `docs/gindema-vm.md`'s "v2: call/return" section).
+    /// Teaching flattening to handle that is future work, not yet done;
+    /// refusing cleanly here beats silently producing a program that jumps
+    /// to the wrong place.
+    UnsupportedOpcode(OpCode),
 }
 
 impl fmt::Display for ObfuscateError {
@@ -43,6 +56,10 @@ impl fmt::Display for ObfuscateError {
             Self::TooManyLocals => {
                 write!(f, "program already uses the maximum 255 local slots")
             }
+            Self::UnsupportedOpcode(op) => write!(
+                f,
+                "flatten_control_flow doesn't yet support {op:?} (see docs/gindema-vm.md)"
+            ),
         }
     }
 }

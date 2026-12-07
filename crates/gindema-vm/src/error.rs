@@ -59,6 +59,21 @@ pub enum VmError {
         /// How many local slots the program actually declares.
         local_count: usize,
     },
+    /// [`crate::OpCode::LoadHeap`]/[`crate::OpCode::StoreHeap`] popped an
+    /// address that's negative or `>=` the program's declared
+    /// [`crate::Program::heap_size`], or a non-`Int` value where an address
+    /// was expected.
+    InvalidHeapAddr(i64),
+    /// [`crate::OpCode::Return`] ran with nothing on the return-address
+    /// stack — a `Return` with no matching [`crate::OpCode::Call`] before
+    /// it, on whatever path actually reached it.
+    CallStackUnderflow,
+    /// [`crate::OpCode::Call`] nested deeper than [`crate::MAX_CALL_DEPTH`]
+    /// — almost certainly unbounded recursion (which this first version of
+    /// `Call`/`Return` doesn't support at all: see `docs/gindema-vm.md`'s
+    /// "v2: call/return" section) rather than a legitimately deep call
+    /// chain.
+    CallStackOverflow,
 }
 
 impl fmt::Display for VmError {
@@ -79,6 +94,9 @@ impl fmt::Display for VmError {
                 f,
                 "{given} argument(s) given but the program only has {local_count} local slot(s)"
             ),
+            Self::InvalidHeapAddr(a) => write!(f, "invalid heap address {a}"),
+            Self::CallStackUnderflow => write!(f, "return with no matching call"),
+            Self::CallStackOverflow => write!(f, "call nested too deep (unbounded recursion?)"),
         }
     }
 }

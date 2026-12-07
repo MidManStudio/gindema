@@ -16,6 +16,11 @@
 //! - `.locals N` sets the program's local-slot count (see
 //!   [`crate::ProgramBuilder::new`]); omitted, it defaults to `0`. At most
 //!   one `.locals` directive per source.
+//! - `.heap N` sets the program's heap size (see
+//!   [`crate::ProgramBuilder::with_heap`]); omitted, it defaults to `0`
+//!   (any `load_heap`/`store_heap` then fails at run time -- see
+//!   [`crate::VmError::InvalidHeapAddr`]). At most one `.heap` directive per
+//!   source, same as `.locals`.
 //! - `name:` defines a label at the next instruction (or at the end of the
 //!   program, if nothing follows it) -- forward references resolve the same
 //!   as backward ones, since every label name is collected before any
@@ -23,13 +28,14 @@
 //!   (`top: load_local 0`).
 //! - One mnemonic per remaining instruction line, matching
 //!   [`crate::ProgramBuilder`]'s emitter methods one-to-one: `halt`, `pop`,
-//!   `dup`, `swap`, `add`, `sub`, `mul`, `div`, `neg`, `not`, `eq`, `lt` (no
-//!   operand); `load_const <literal>` (an integer, a float containing `.`,
-//!   or `true`/`false` -- added to the constant pool fresh each time, see
-//!   "Known limits" in `docs/gindema-vm.md`); `load_local <slot>` /
-//!   `store_local <slot>` (a `u8` slot index); `jump <label>` /
-//!   `jump_if_false <label>` (a label name defined somewhere in the same
-//!   source).
+//!   `dup`, `swap`, `add`, `sub`, `mul`, `div`, `neg`, `not`, `eq`, `lt`,
+//!   `load_heap`, `store_heap`, `ret`, `add_wrap`, `mul_wrap`, `and`, `or`,
+//!   `xor`, `shl`, `shr`, `rotl`, `rotr` (no operand); `load_const <literal>`
+//!   (an integer, a float containing `.`, or `true`/`false` -- added to the
+//!   constant pool fresh each time, see "Known limits" in
+//!   `docs/gindema-vm.md`); `load_local <slot>` / `store_local <slot>` (a
+//!   `u8` slot index); `jump <label>` / `jump_if_false <label>` /
+//!   `call <label>` (a label name defined somewhere in the same source).
 //!
 //! # Example
 //!
@@ -84,11 +90,12 @@ use crate::value::Value;
 /// what its fields mean, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AsmError {
-    /// A `.` directive this assembler doesn't know (only `.locals` is
-    /// defined). Fields: line number, the unknown directive's name.
+    /// A `.` directive this assembler doesn't know (only `.locals` and
+    /// `.heap` are defined). Fields: line number, the unknown directive's
+    /// name.
     UnknownDirective(usize, String),
-    /// A directive (currently only `.locals`) appeared more than once.
-    /// Fields: line number, the directive's name.
+    /// A directive (`.locals` or `.heap`) appeared more than once. Fields:
+    /// line number, the directive's name.
     DuplicateDirective(usize, String),
     /// An instruction mnemonic this assembler doesn't know. Fields: line
     /// number, the unknown mnemonic text.
@@ -177,6 +184,7 @@ enum ParsedLine<'a> {
 /// way a corrupted one would be.
 pub fn assemble(source: &str) -> Result<Program, AsmError> {
     let mut locals: Option<u8> = None;
+    let mut heap: Option<u32> = None;
     let mut parsed: Vec<ParsedLine> = Vec::new();
 
     for (zero_based, raw_line) in source.lines().enumerate() {
@@ -187,7 +195,7 @@ pub fn assemble(source: &str) -> Result<Program, AsmError> {
         }
 
         if let Some(rest) = line.strip_prefix('.') {
-            parse_directive(rest, line_no, &mut locals)?;
+            parse_directive(rest, line_no, &mut locals, &mut heap)?;
             continue;
         }
 
@@ -238,7 +246,7 @@ pub fn assemble(source: &str) -> Result<Program, AsmError> {
             line,
         } = parsed_line
         {
-            if matches!(*mnemonic, "jump" | "jump_if_false") {
+            if matches!(*mnemonic, "jump" | "jump_if_false" | "call") {
                 let name = require_operand(*operand, mnemonic, *line)?;
                 if !defined.contains(name) {
                     return Err(AsmError::UndefinedLabel(name.to_string()));
@@ -248,6 +256,9 @@ pub fn assemble(source: &str) -> Result<Program, AsmError> {
     }
 
     let mut builder = ProgramBuilder::new(locals.unwrap_or(0));
+    if let Some(size) = heap {
+        builder.with_heap(size);
+    }
     let mut labels: HashMap<&str, LabelId> = HashMap::with_capacity(defined.len());
     for name in &defined {
         labels.insert(name, builder.new_label());
@@ -269,7 +280,12 @@ pub fn assemble(source: &str) -> Result<Program, AsmError> {
     Ok(builder.build()?)
 }
 
-fn parse_directive(rest: &str, line: usize, locals: &mut Option<u8>) -> Result<(), AsmError> {
+fn parse_directive(
+    rest: &str,
+    line: usize,
+    locals: &mut Option<u8>,
+    heap: &mut Option<u32>,
+) -> Result<(), AsmError> {
     let mut tokens = rest.split_whitespace();
     let name = tokens.next().unwrap_or_default();
     match name {
@@ -284,6 +300,19 @@ fn parse_directive(rest: &str, line: usize, locals: &mut Option<u8>) -> Result<(
                 return Err(AsmError::DuplicateDirective(line, ".locals".to_string()));
             }
             *locals = Some(parse_u8(text, ".locals", line)?);
+            Ok(())
+        }
+        "heap" => {
+            let text = tokens
+                .next()
+                .ok_or_else(|| AsmError::MissingOperand(line, ".heap".to_string()))?;
+            if tokens.next().is_some() {
+                return Err(AsmError::TooManyOperands(line, ".heap".to_string()));
+            }
+            if heap.is_some() {
+                return Err(AsmError::DuplicateDirective(line, ".heap".to_string()));
+            }
+            *heap = Some(parse_u32(text, ".heap", line)?);
             Ok(())
         }
         other => Err(AsmError::UnknownDirective(line, other.to_string())),
@@ -339,6 +368,22 @@ fn emit(
             let text = require_operand(operand, mnemonic, line)?;
             b.jump_if_false(labels[text]);
         }
+        "call" => {
+            let text = require_operand(operand, mnemonic, line)?;
+            b.call(labels[text]);
+        }
+        "load_heap" => no_operand!(load_heap),
+        "store_heap" => no_operand!(store_heap),
+        "ret" => no_operand!(ret),
+        "add_wrap" => no_operand!(add_wrap),
+        "mul_wrap" => no_operand!(mul_wrap),
+        "and" => no_operand!(and),
+        "or" => no_operand!(or),
+        "xor" => no_operand!(xor),
+        "shl" => no_operand!(shl),
+        "shr" => no_operand!(shr),
+        "rotl" => no_operand!(rotl),
+        "rotr" => no_operand!(rotr),
         other => return Err(AsmError::UnknownMnemonic(line, other.to_string())),
     }
     Ok(())
@@ -377,6 +422,11 @@ fn parse_literal(text: &str, mnemonic: &str, line: usize) -> Result<Value, AsmEr
 
 fn parse_u8(text: &str, mnemonic: &str, line: usize) -> Result<u8, AsmError> {
     text.parse::<u8>()
+        .map_err(|_| AsmError::InvalidOperand(line, mnemonic.to_string(), text.to_string()))
+}
+
+fn parse_u32(text: &str, mnemonic: &str, line: usize) -> Result<u32, AsmError> {
+    text.parse::<u32>()
         .map_err(|_| AsmError::InvalidOperand(line, mnemonic.to_string(), text.to_string()))
 }
 
@@ -499,6 +549,89 @@ mod tests {
 
         let program = assemble("load_const false\nhalt\n").unwrap();
         assert_eq!(program.constants(), [Value::Bool(false)]);
+    }
+
+    #[test]
+    fn heap_directive_and_load_store_heap_round_trip() {
+        let source = "
+            .heap 4
+            load_const 42
+            load_const 0
+            store_heap
+            load_const 0
+            load_heap
+            halt
+        ";
+        let program = assemble(source).unwrap();
+        assert_eq!(program.heap_size(), 4);
+        let mut vm = Vm::new();
+        assert_eq!(vm.run(&program).unwrap(), Some(Value::Int(42)));
+    }
+
+    #[test]
+    fn omitted_heap_directive_defaults_to_zero() {
+        let program = assemble("halt\n").unwrap();
+        assert_eq!(program.heap_size(), 0);
+    }
+
+    #[test]
+    fn duplicate_heap_directive_is_rejected() {
+        assert_eq!(
+            assemble(".heap 1\n.heap 2\nhalt\n"),
+            Err(AsmError::DuplicateDirective(2, ".heap".to_string()))
+        );
+    }
+
+    #[test]
+    fn call_and_ret_assemble_a_subroutine() {
+        let source = "
+            .locals 1
+            load_const 5
+            store_local 0
+            call double
+            jump after
+        double:
+            load_local 0
+            load_local 0
+            add
+            store_local 0
+            ret
+        after:
+            load_local 0
+            halt
+        ";
+        let program = assemble(source).unwrap();
+        let mut vm = Vm::new();
+        assert_eq!(vm.run(&program).unwrap(), Some(Value::Int(10)));
+    }
+
+    #[test]
+    fn call_to_undefined_label_is_rejected_not_panicked() {
+        assert_eq!(
+            assemble("call nowhere\nhalt\n"),
+            Err(AsmError::UndefinedLabel("nowhere".to_string()))
+        );
+    }
+
+    #[test]
+    fn wrapping_and_bitwise_mnemonics_assemble_and_run() {
+        let source = "
+            load_const 12
+            load_const 10
+            and
+            load_const 2
+            shl
+            halt
+        ";
+        // (12 & 10) << 2 == 8 << 2 == 32
+        let program = assemble(source).unwrap();
+        let mut vm = Vm::new();
+        assert_eq!(vm.run(&program).unwrap(), Some(Value::Int(32)));
+
+        let program =
+            assemble("load_const 9223372036854775807\nload_const 1\nadd_wrap\nhalt\n").unwrap();
+        let mut vm = Vm::new();
+        assert_eq!(vm.run(&program).unwrap(), Some(Value::Int(i64::MIN)));
     }
 
     #[test]

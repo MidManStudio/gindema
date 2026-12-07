@@ -69,6 +69,11 @@ fn main() {
             key,
             output_dir,
         } => commands::run_unpack(&input, &key, &output_dir),
+        Command::Bench {
+            input,
+            iterations,
+            args,
+        } => commands::run_bench(&input, iterations, &args),
     };
 
     if let Err(e) = result {

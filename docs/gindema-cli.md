@@ -36,6 +36,7 @@ gindema-cli flatten <input> <output> --seed <S>
 gindema-cli fluff <input> <output> --seed <S>
 gindema-cli pack <output> <input>... [--honeypots N] [--seed S]
 gindema-cli unpack <input> --key <BASE64> <output-dir>
+gindema-cli bench <input> [--iterations N] [--args i64,i64,...]
 gindema-cli help
 ```
 
@@ -87,6 +88,17 @@ gindema-cli help
   zero-padded 0-based order). The container stores no filenames by design
   (see `docs/gindema-container.md`'s "Known limits"), so original names
   are never recovered — this is expected, not a bug.
+- **`bench`** (v2) loads a program file and runs it `--iterations` times
+  (default `1`), each run seeded with `--args` (a comma-separated `i64`
+  list — `local[i]` from `args[i]`, same as `run_with_args`; default none,
+  so every local starts at `0`), reusing one `Vm` across all of them. Reports
+  wall time, runs/second, and — via `gindema_vm::Vm::last_step_count`,
+  accumulated across every iteration — total instructions executed and
+  instructions/second. This is gindema-vm's own interpreter throughput on
+  whatever machine it's run on, for whatever program it's given: the real
+  number behind `docs/gindema-vm.md`'s "v2: real measured throughput"
+  section, and the tool that produced it. `--iterations 0` is rejected
+  (`--iterations must be at least 1`) rather than silently doing nothing.
 
 ## Modules
 
@@ -102,11 +114,18 @@ you asked for didn't work."
 **What it does:** `Command` (one variant per subcommand, including
 `Help`), `parse_args(&[String]) -> Result<Command, ArgsError>`, and
 `USAGE`. Deliberately hand-rolled rather than built on a crate like `clap`:
-nine subcommands with a handful of positional paths, a variable-length
-input list for `pack`, and a few optional `--seed`/`--honeypots`/`--key`
-flags between them still doesn't need a general-purpose argument parser,
-and keeping this crate's own dependency footprint small felt like the
-right trade for that parsing logic. `parse_input_output_seed` is shared by
+ten subcommands with a handful of positional paths, a variable-length
+input list for `pack`, and a few optional `--seed`/`--honeypots`/`--key`/
+`--iterations`/`--args` flags between them still doesn't need a
+general-purpose argument parser, and keeping this crate's own dependency
+footprint small felt like the right trade for that parsing logic.
+**v2: `parse_bench`** parses `bench`'s one required path plus its two
+optional flags (`--iterations`, defaulting to `1`; `--args`, a
+comma-separated `i64` list via a small `parse_i64_list` helper, defaulting
+to empty) with a small manual loop rather than `parse_input_output_seed`'s
+shape, since `bench` is the first subcommand with no `<output>` at all —
+`--iterations 0` is rejected explicitly (would otherwise silently run the
+program zero times and report nothing useful). `parse_input_output_seed` is shared by
 `remap`, `flatten`, and `fluff` — all three take the exact same
 `<input> <output> --seed <S>` shape and differ only in which
 `gindema-vm`/`gindema-obfuscate` function `commands.rs` goes on to call
@@ -120,19 +139,21 @@ without touching the filesystem — every test in this file calls
 `parse_args` directly and checks the resulting `Command` or that it's an
 `Err`, never spawning the actual binary.
 
-**Tests:** inline, 19 (up from 15: 2 new for `flatten`, 2 new for
-`fluff`, mirroring `remap`'s own pair exactly since all three now share
-one parser). No args or `help`/`--help` all give `Command::Help`; `demo`
-with no flags defaults `honeypots`/`seed` to `0`; `demo` with both flags
-in either order; `demo` missing its output path errors; `info`/`run` each
-require exactly one path (zero or two both error); `remap`/`flatten`/
-`fluff` each need both paths and `--seed`, and error without the seed; an
-unknown subcommand and an unknown flag both error; a non-numeric `--seed`
-value errors instead of panicking on the `.parse::<u64>()` call;
-`assemble` needs exactly a source and an output path; `pack` with one
-input and no flags, with multiple inputs and both flags, and missing its
-output or any input all error correctly; `unpack` with `--key` and two
-paths parses, and errors without `--key`.
+**Tests:** inline, 23 (up from 19: 4 new for `bench`). No args or
+`help`/`--help` all give `Command::Help`; `demo` with no flags defaults
+`honeypots`/`seed` to `0`; `demo` with both flags in either order; `demo`
+missing its output path errors; `info`/`run` each require exactly one path
+(zero or two both error); `remap`/`flatten`/`fluff` each need both paths
+and `--seed`, and error without the seed; an unknown subcommand and an
+unknown flag both error; a non-numeric `--seed` value errors instead of
+panicking on the `.parse::<u64>()` call; `assemble` needs exactly a source
+and an output path; `pack` with one input and no flags, with multiple
+inputs and both flags, and missing its output or any input all error
+correctly; `unpack` with `--key` and two paths parses, and errors without
+`--key`. **v2:** `bench` with just a path defaults `iterations` to `1` and
+`args` to empty; `bench` with both flags set parses them correctly; `bench`
+rejects `--iterations 0` and a missing path; `bench` rejects a non-numeric
+entry in `--args` rather than panicking on the inner `.parse::<i64>()`.
 
 ### `commands.rs`
 **What it does:** `build_demo_program(honeypot_count, seed) -> Program` —
@@ -158,6 +179,20 @@ logic itself is unit-testable without touching disk. `run_flatten`'s and
 `run_fluff`'s own doc comments are where the "apply flatten before
 fluff/remap" pipeline-order advice actually lives, since that's where
 someone wiring these into a script would read it.
+
+**v2: `run_bench`.** Loads a program once, reuses one `Vm` across every
+iteration (a fresh local/heap/call-stack array is still allocated per run
+internally — same cost any other caller of `run_with_args` already pays,
+not something `bench` adds), and accumulates `Vm::last_step_count()` after
+each run rather than computing it from the program's own static size,
+since a loop-heavy program's real instruction count depends on its
+*inputs*, not just its bytes. `DEFAULT_STEP_LIMIT` is used for every run
+(no `--step-limit` flag) — simple enough for a first `bench`
+implementation, and a program that needs more than ten million
+instructions per iteration can already get there by lowering
+`--iterations` and scaling the program's own loop count up instead, which
+is what this crate's own real throughput measurement actually did (see
+`docs/gindema-vm.md`'s "v2: real measured throughput").
 
 **Tests:** inline, 14 (up from 10), all pure (no filesystem access —
 `run_*`'s file I/O isn't itself unit tested, only `build_demo_program`/
@@ -214,11 +249,12 @@ cleanly (an `Err`, not a panic).
 ## CI and Workflows
 
 See `.github/workflows/ci.yml` (workspace-wide, workflow_dispatch only).
-`cargo test -p gindema-cli` runs 33 unit tests (up from 25: 4 new in
-`cli.rs`, 4 new in `commands.rs`); `cargo clippy -p gindema-cli
---all-targets -- -D warnings` and `cargo fmt -p gindema-cli -- --check`
-are both clean. Beyond the unit tests, the actual built binary was run
-end-to-end by hand in the sandbox three times across this crate's
+`cargo test -p gindema-cli` runs 36 unit tests (up from 33: the 4 new
+`bench`-parsing tests in `cli.rs` above, net of other small changes since);
+`cargo clippy -p
+gindema-cli --all-targets -- -D warnings` and `cargo fmt -p gindema-cli --
+--check` are both clean. Beyond the unit tests, the actual built binary
+was run end-to-end by hand in the sandbox three times across this crate's
 sessions: `demo --honeypots 3` → `info` → `run` (`Int(55)`) →
 `remap --seed 777` → `info`/`run` on the remapped file (`opcode map:
 remapped (non-identity)`, `Int(55)` again) → `run` on a nonexistent file
@@ -231,8 +267,11 @@ giving `Int(55)` — plus the documented wrong-order case run for real
 (`fluff` then `flatten` on the same starting program lands at exactly 370
 bytes, the same size as flattening the un-fluffed original directly,
 confirming the fluff really is discarded rather than silently kept) and a
-missing-file error on `flatten` itself (exit code 1, no panic). Verified
-in the sandbox on Rust 1.100.
+missing-file error on `flatten` itself (exit code 1, no panic). **v2:**
+`bench` run for real too, against a hand-assembled million-iteration
+counting loop — see `docs/gindema-vm.md`'s "v2: real measured throughput"
+for the actual numbers it produced and what they're measuring. Verified in
+the sandbox on Rust 1.100.
 
 This crate was part of the workspace-wide `cargo test`/`clippy`/`fmt` that
 `ci.yml` ran successfully on the real GitHub Actions runner at commit

@@ -23,9 +23,8 @@ use crate::fluff::fluff_len_at;
 use crate::opcode::{OpCode, CONST_INDEX_WIDTH, JUMP_TARGET_WIDTH, LOCAL_SLOT_WIDTH, OPCODE_WIDTH};
 use crate::program::Program;
 
-/// An instruction's already-interpreted operand. `None` for the twelve
-/// opcodes that take none; see [`OpCode::operand_width`] for which is
-/// which.
+/// An instruction's already-interpreted operand. `None` for the opcodes
+/// that take none; see [`OpCode::operand_width`] for which is which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operand {
     /// No operand.
@@ -34,11 +33,15 @@ pub enum Operand {
     ConstIndex(u16),
     /// [`OpCode::LoadLocal`]/[`OpCode::StoreLocal`]'s local-slot index.
     LocalSlot(u8),
-    /// [`OpCode::Jump`]/[`OpCode::JumpIfFalse`]'s target -- an absolute bit
-    /// offset into the *same* program's stream, exactly as encoded (if the
-    /// program carries fluff, this is the target's fluff-start offset, the
-    /// same value [`DecodedInstr::bit_offset`] reports for the instruction
-    /// actually sitting there -- see [`decode_program`]'s docs).
+    /// [`OpCode::Jump`]/[`OpCode::JumpIfFalse`]/[`OpCode::Call`]'s target --
+    /// an absolute bit offset into the *same* program's stream, exactly as
+    /// encoded (if the program carries fluff, this is the target's
+    /// fluff-start offset, the same value [`DecodedInstr::bit_offset`]
+    /// reports for the instruction actually sitting there -- see
+    /// [`decode_program`]'s docs). `Call`'s *return* address is not an
+    /// operand at all -- it's computed at run time and never appears in the
+    /// encoded stream (see [`crate::OpCode::Call`]), so there is nothing for
+    /// a static decode to report for it.
     JumpTarget(u64),
 }
 
@@ -110,7 +113,7 @@ pub fn decode_program(program: &Program) -> Result<Vec<DecodedInstr>, VmError> {
             OpCode::LoadLocal | OpCode::StoreLocal => {
                 Operand::LocalSlot(reader.read_bits(LOCAL_SLOT_WIDTH)? as u8)
             }
-            OpCode::Jump | OpCode::JumpIfFalse => {
+            OpCode::Jump | OpCode::JumpIfFalse | OpCode::Call => {
                 Operand::JumpTarget(reader.read_bits(JUMP_TARGET_WIDTH)?)
             }
             _ => Operand::None,

@@ -5,12 +5,13 @@
 
 use std::error::Error;
 use std::path::Path;
+use std::time::Instant;
 
 use gindema_container::{ContainerBuilder, ContainerError, ContainerKey, ContainerReader};
 use gindema_obfuscate::{
     flatten_control_flow, inject_honeypot, obfuscate_with_fluff, remap_opcodes,
 };
-use gindema_vm::{assemble, OpcodeMap, Program, ProgramBuilder, Value, Vm};
+use gindema_vm::{assemble, OpcodeMap, Program, ProgramBuilder, Value, Vm, DEFAULT_STEP_LIMIT};
 
 /// Builds the one fixed demo program this crate ships: sums `1..=10` via a
 /// real loop (so there's a jump target worth exercising), into local slot
@@ -269,6 +270,56 @@ pub fn run_unpack(input: &Path, key_b64: &str, output_dir: &Path) -> Result<(), 
         input.display(),
         output_dir.display(),
     );
+    Ok(())
+}
+
+/// `bench <input> [--iterations N] [--args i64,i64,...]`: runs a program
+/// `iterations` times (the same already-loaded [`Program`] and the same
+/// [`Vm`] reused across all of them — a fresh local/heap/call-stack array is
+/// still allocated per run internally, same as any other caller; see
+/// `gindema_vm::Vm::run_with_args`'s own docs) and reports wall time and
+/// throughput, in both runs/second and instructions/second (via
+/// [`gindema_vm::Vm::last_step_count`], accumulated across every
+/// iteration) — a `Program`'s own static byte size says nothing about how
+/// many instructions a loop-heavy run of it actually executes, so this is
+/// the number that actually answers "is the interpreter fast enough for
+/// real use", not just "how big is the bytecode". See
+/// `docs/gindema-vm-v2-plan.md` for why this was the first thing built in
+/// v2, before heap/call/bitwise: a size estimate for the real workload
+/// (floor generation) is only useful once there's a real number to compare
+/// it against.
+pub fn run_bench(input: &Path, iterations: u64, args: &[i64]) -> Result<(), Box<dyn Error>> {
+    let bytes = std::fs::read(input)?;
+    let program = Program::from_bytes(&bytes)?;
+    let values: Vec<Value> = args.iter().map(|i| Value::Int(*i)).collect();
+
+    let mut vm = Vm::new();
+    let mut total_steps: u128 = 0;
+    let start = Instant::now();
+    for _ in 0..iterations {
+        vm.run_with_args(&program, &values, DEFAULT_STEP_LIMIT)?;
+        total_steps += u128::from(vm.last_step_count());
+    }
+    let elapsed = start.elapsed();
+
+    let secs = elapsed.as_secs_f64();
+    let runs_per_sec = if secs > 0.0 {
+        iterations as f64 / secs
+    } else {
+        f64::INFINITY
+    };
+    let instrs_per_sec = if secs > 0.0 {
+        total_steps as f64 / secs
+    } else {
+        f64::INFINITY
+    };
+
+    println!("{}", input.display());
+    println!("  iterations:        {iterations}");
+    println!("  wall time:         {elapsed:?}");
+    println!("  runs/sec:          {runs_per_sec:.0}");
+    println!("  total instructions: {total_steps}");
+    println!("  instructions/sec:  {instrs_per_sec:.0}");
     Ok(())
 }
 

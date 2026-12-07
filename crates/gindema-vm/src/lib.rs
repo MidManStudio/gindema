@@ -13,10 +13,15 @@
 //! state-dependent decoding are `gindema-obfuscate`'s job, layered on top of
 //! this fixed baseline instruction set — not this crate's.
 //!
-//! This first pass is deliberately scoped to a correct, safe, well-tested
-//! core rather than a complete one: see `docs/gindema-vm.md`'s "Known
-//! limits" for what's intentionally not here yet (functions/calls, more
-//! value types). A textual assembly syntax now exists ([`assemble`]) -- see
+//! This first pass was deliberately scoped to a correct, safe, well-tested
+//! core rather than a complete one; v2 added addressable heap memory
+//! ([`OpCode::LoadHeap`]/[`OpCode::StoreHeap`]), subroutines with no
+//! per-call frames ([`OpCode::Call`]/[`OpCode::Return`]), and wrapping and
+//! bitwise ops for PRNG-style code ([`OpCode::AddWrap`] and friends) -- see
+//! `docs/gindema-vm.md`'s "v2: heap", "v2: call/return", and "v2: wrapping
+//! and bitwise ops" sections for what each does and doesn't support, and
+//! "Known limits" for what's still not here (recursion with real stack
+//! frames, more value types). A textual assembly syntax now exists ([`assemble`]) -- see
 //! its own module docs for the syntax. [`decode_program`] decodes an
 //! already-built program back into a structured instruction list --
 //! `gindema-obfuscate`'s control-flow flattening pass is built on it.
@@ -71,4 +76,4 @@ pub use opcode_map::{OpcodeMap, OpcodeMapError};
 pub use program::{BuildError, Instr, LabelId, Program, ProgramBuilder};
 pub use remap::remap_program;
 pub use value::Value;
-pub use vm::{Vm, DEFAULT_STEP_LIMIT};
+pub use vm::{Vm, DEFAULT_STEP_LIMIT, MAX_CALL_DEPTH};

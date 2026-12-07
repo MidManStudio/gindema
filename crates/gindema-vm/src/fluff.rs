@@ -199,6 +199,7 @@ pub fn interleave_fluff(program: &Program, seed: u64) -> Result<Program, VmError
         code_bit_len: new_end_bit,
         constants: program.constants().to_vec(),
         local_count: program.local_count(),
+        heap_size: program.heap_size(),
         opcode_map: program.opcode_map().clone(),
         fluff_seed: Some(seed),
     })
@@ -300,7 +301,9 @@ mod tests {
     fn remapping_a_fluffed_program_preserves_its_fluff_and_behavior() {
         let mut raw_values = [0u8; crate::opcode::OPCODE_COUNT];
         for (i, v) in raw_values.iter_mut().enumerate() {
-            *v = (63 - i * 3) as u8;
+            // See remap.rs's scrambled_map() for why `63 - i` rather than
+            // `63 - i * 3`.
+            *v = (63 - i) as u8;
         }
         let map = OpcodeMap::from_permutation(raw_values).unwrap();
 
@@ -321,6 +324,16 @@ mod tests {
         assert_eq!(restored, fluffed);
         let mut vm = Vm::new();
         assert_eq!(vm.run(&restored).unwrap(), Some(Value::Int(5)));
+    }
+
+    #[test]
+    fn fluffing_preserves_heap_size() {
+        let mut b = ProgramBuilder::new(0);
+        b.with_heap(77);
+        b.halt();
+        let original = b.build().unwrap();
+        let fluffed = interleave_fluff(&original, 1).unwrap();
+        assert_eq!(fluffed.heap_size(), 77);
     }
 
     #[test]

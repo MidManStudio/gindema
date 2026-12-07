@@ -142,6 +142,135 @@ impl Value {
             _ => Err(VmError::TypeMismatch),
         }
     }
+
+    /// Extracts the raw `i64`, or `None` for `Float`/`Bool`. Shared by every
+    /// method below: wrapping and bitwise ops are `Int`-only (see
+    /// `docs/gindema-vm.md`'s "v2: wrapping and bitwise ops" section for
+    /// why `Int`'s own two's-complement bit pattern is reused rather than
+    /// adding a separate unsigned [`Value`] kind).
+    fn as_int(self) -> Option<i64> {
+        match self {
+            Self::Int(i) => Some(i),
+            Self::Float(_) | Self::Bool(_) => None,
+        }
+    }
+
+    /// Adds two `Int`s, wrapping on overflow instead of erroring — the
+    /// `Int`-only, never-fails counterpart to [`Value::try_add`]. See
+    /// [`crate::OpCode::AddWrap`].
+    ///
+    /// # Errors
+    /// [`VmError::TypeMismatch`] on anything but `Int`.
+    pub fn wrapping_add(self, other: Self) -> Result<Self, VmError> {
+        match (self.as_int(), other.as_int()) {
+            (Some(a), Some(b)) => Ok(Self::Int(a.wrapping_add(b))),
+            _ => Err(VmError::TypeMismatch),
+        }
+    }
+
+    /// Multiplies two `Int`s, wrapping on overflow. See [`Value::wrapping_add`]
+    /// and [`crate::OpCode::MulWrap`].
+    ///
+    /// # Errors
+    /// [`VmError::TypeMismatch`] on anything but `Int`.
+    pub fn wrapping_mul(self, other: Self) -> Result<Self, VmError> {
+        match (self.as_int(), other.as_int()) {
+            (Some(a), Some(b)) => Ok(Self::Int(a.wrapping_mul(b))),
+            _ => Err(VmError::TypeMismatch),
+        }
+    }
+
+    /// Bitwise AND of two `Int`s' raw patterns. See [`crate::OpCode::And`].
+    /// Named `try_bit_and`, not `bitand` — the latter is confusable with
+    /// `std::ops::BitAnd::bitand`, which clippy (rightly) flags even though
+    /// this type doesn't implement that trait.
+    ///
+    /// # Errors
+    /// [`VmError::TypeMismatch`] on anything but `Int`.
+    pub fn try_bit_and(self, other: Self) -> Result<Self, VmError> {
+        match (self.as_int(), other.as_int()) {
+            (Some(a), Some(b)) => Ok(Self::Int(a & b)),
+            _ => Err(VmError::TypeMismatch),
+        }
+    }
+
+    /// Bitwise OR of two `Int`s' raw patterns. See [`crate::OpCode::Or`].
+    /// Named `try_bit_or` for the same reason as [`Value::try_bit_and`].
+    ///
+    /// # Errors
+    /// [`VmError::TypeMismatch`] on anything but `Int`.
+    pub fn try_bit_or(self, other: Self) -> Result<Self, VmError> {
+        match (self.as_int(), other.as_int()) {
+            (Some(a), Some(b)) => Ok(Self::Int(a | b)),
+            _ => Err(VmError::TypeMismatch),
+        }
+    }
+
+    /// Bitwise XOR of two `Int`s' raw patterns. See [`crate::OpCode::Xor`].
+    /// Named `try_bit_xor` for the same reason as [`Value::try_bit_and`].
+    ///
+    /// # Errors
+    /// [`VmError::TypeMismatch`] on anything but `Int`.
+    pub fn try_bit_xor(self, other: Self) -> Result<Self, VmError> {
+        match (self.as_int(), other.as_int()) {
+            (Some(a), Some(b)) => Ok(Self::Int(a ^ b)),
+            _ => Err(VmError::TypeMismatch),
+        }
+    }
+
+    /// Shifts `self`'s raw pattern left by `amount`'s low 6 bits (so the
+    /// shift amount is always `0..64`, the same masking a hardware shift
+    /// instruction applies — never a panic or UB for a huge or negative
+    /// amount). See [`crate::OpCode::Shl`]. Named `try_shift_left`, not `shl`,
+    /// for the same reason as [`Value::try_bit_and`].
+    ///
+    /// # Errors
+    /// [`VmError::TypeMismatch`] on anything but `Int` for either operand.
+    pub fn try_shift_left(self, amount: Self) -> Result<Self, VmError> {
+        match (self.as_int(), amount.as_int()) {
+            (Some(a), Some(b)) => Ok(Self::Int(a.wrapping_shl(b as u32))),
+            _ => Err(VmError::TypeMismatch),
+        }
+    }
+
+    /// Shifts `self`'s raw pattern right by `amount`'s low 6 bits,
+    /// **logically** (zero-filled, as if `self` were unsigned) rather than
+    /// arithmetically — see [`crate::OpCode::Shr`] for why. Same masking as
+    /// [`Value::try_shift_left`], and named `try_shift_right` for the same reason
+    /// as [`Value::try_bit_and`].
+    ///
+    /// # Errors
+    /// [`VmError::TypeMismatch`] on anything but `Int` for either operand.
+    pub fn try_shift_right(self, amount: Self) -> Result<Self, VmError> {
+        match (self.as_int(), amount.as_int()) {
+            (Some(a), Some(b)) => Ok(Self::Int((a as u64).wrapping_shr(b as u32) as i64)),
+            _ => Err(VmError::TypeMismatch),
+        }
+    }
+
+    /// Rotates `self`'s raw 64-bit pattern left by `amount`'s low 6 bits.
+    /// See [`crate::OpCode::RotL`].
+    ///
+    /// # Errors
+    /// [`VmError::TypeMismatch`] on anything but `Int` for either operand.
+    pub fn rotl(self, amount: Self) -> Result<Self, VmError> {
+        match (self.as_int(), amount.as_int()) {
+            (Some(a), Some(b)) => Ok(Self::Int((a as u64).rotate_left(b as u32 & 63) as i64)),
+            _ => Err(VmError::TypeMismatch),
+        }
+    }
+
+    /// Rotates `self`'s raw 64-bit pattern right by `amount`'s low 6 bits.
+    /// See [`crate::OpCode::RotR`].
+    ///
+    /// # Errors
+    /// [`VmError::TypeMismatch`] on anything but `Int` for either operand.
+    pub fn rotr(self, amount: Self) -> Result<Self, VmError> {
+        match (self.as_int(), amount.as_int()) {
+            (Some(a), Some(b)) => Ok(Self::Int((a as u64).rotate_right(b as u32 & 63) as i64)),
+            _ => Err(VmError::TypeMismatch),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -227,5 +356,99 @@ mod tests {
     fn not_rejects_non_bool() {
         assert_eq!(Value::Bool(false).try_not(), Ok(Value::Bool(true)));
         assert_eq!(Value::Int(0).try_not(), Err(VmError::TypeMismatch));
+    }
+
+    #[test]
+    fn wrapping_add_and_mul_wrap_instead_of_erroring() {
+        assert_eq!(
+            Value::Int(i64::MAX).wrapping_add(Value::Int(1)),
+            Ok(Value::Int(i64::MIN))
+        );
+        assert_eq!(
+            Value::Int(i64::MAX).wrapping_mul(Value::Int(2)),
+            Ok(Value::Int(-2))
+        );
+        // The ordinary, non-overflowing case still gives the obvious answer.
+        assert_eq!(Value::Int(2).wrapping_add(Value::Int(3)), Ok(Value::Int(5)));
+    }
+
+    #[test]
+    fn wrapping_ops_reject_float_and_bool() {
+        assert_eq!(
+            Value::Float(1.0).wrapping_add(Value::Int(1)),
+            Err(VmError::TypeMismatch)
+        );
+        assert_eq!(
+            Value::Bool(true).wrapping_mul(Value::Int(1)),
+            Err(VmError::TypeMismatch)
+        );
+    }
+
+    #[test]
+    fn bitwise_and_or_xor_on_int_patterns() {
+        assert_eq!(
+            Value::Int(0b1100).try_bit_and(Value::Int(0b1010)),
+            Ok(Value::Int(0b1000))
+        );
+        assert_eq!(
+            Value::Int(0b1100).try_bit_or(Value::Int(0b1010)),
+            Ok(Value::Int(0b1110))
+        );
+        assert_eq!(
+            Value::Int(0b1100).try_bit_xor(Value::Int(0b1010)),
+            Ok(Value::Int(0b0110))
+        );
+        assert_eq!(
+            Value::Float(1.0).try_bit_and(Value::Int(1)),
+            Err(VmError::TypeMismatch)
+        );
+    }
+
+    #[test]
+    fn shl_and_shr_mask_the_amount_and_never_panic() {
+        assert_eq!(
+            Value::Int(1).try_shift_left(Value::Int(4)),
+            Ok(Value::Int(16))
+        );
+        // A shift amount of 64 or more is masked to its low 6 bits (64 -> 0)
+        // rather than panicking -- the same thing a hardware shift does.
+        assert_eq!(
+            Value::Int(1).try_shift_left(Value::Int(64)),
+            Ok(Value::Int(1))
+        );
+        assert_eq!(
+            Value::Int(-1).try_shift_left(Value::Int(1000)),
+            Ok(Value::Int(-1)
+                .try_shift_left(Value::Int(1000 & 63))
+                .unwrap())
+        );
+    }
+
+    #[test]
+    fn shr_is_logical_not_arithmetic() {
+        // -1's bit pattern is all ones; a LOGICAL right shift by 1 brings in
+        // a single zero at the top, giving i64::MAX -- an ARITHMETIC shift
+        // would have sign-extended and stayed -1.
+        assert_eq!(
+            Value::Int(-1).try_shift_right(Value::Int(1)),
+            Ok(Value::Int(i64::MAX))
+        );
+        assert_eq!(
+            Value::Int(8).try_shift_right(Value::Int(2)),
+            Ok(Value::Int(2))
+        );
+    }
+
+    #[test]
+    fn rotl_and_rotr_rotate_the_bit_pattern() {
+        // Rotating by 64 (masked to 0) is a no-op; rotating left then right
+        // by the same amount recovers the original value.
+        assert_eq!(Value::Int(0x1).rotl(Value::Int(64)), Ok(Value::Int(0x1)));
+        let original = Value::Int(-42);
+        let amount = Value::Int(13);
+        assert_eq!(original.rotl(amount).unwrap().rotr(amount), Ok(original));
+        // Rotating the top bit of a u64 pattern left by 1 brings it back to
+        // bit 0 -- i64::MIN's pattern is exactly that top bit alone.
+        assert_eq!(Value::Int(i64::MIN).rotl(Value::Int(1)), Ok(Value::Int(1)));
     }
 }

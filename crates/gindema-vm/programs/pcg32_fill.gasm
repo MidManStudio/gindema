@@ -1,0 +1,87 @@
+; Fills the heap with `count` PCG32 outputs (standard O'Neill PCG32,
+; LCG constant 6364136223846793005), one call to the `pcg32_next`
+; subroutine per heap slot -- a real, composite exercise of gindema-vm v2's
+; heap, call/return, and wrapping+bitwise opcodes together, cross-checked
+; in crates/gindema-vm/tests/pcg32_cross_check.rs against a plain Rust
+; reference. See that file for the exact locals layout this relies on.
+;
+; Locals, seeded directly by the 3 args this program is run with
+; (args[0..3] -> locals 0..3, the normal Vm::run_with_args behavior):
+;   0=state  1=inc  2=count
+; Everything past that is this program's own scratch, all starting at 0:
+;   3=xorshifted (scratch)  4=rot (scratch)
+;   5=output (scratch / subroutine return value)
+;   6=loop counter
+.locals 7
+.heap 2000
+
+    load_const 0
+    store_local 6   ; counter = 0
+
+loop_top:
+    load_local 6
+    load_local 2
+    lt
+    jump_if_false loop_end
+
+    call pcg32_next
+
+    load_local 6
+    store_heap
+
+    load_local 6
+    load_const 1
+    add
+    store_local 6
+    jump loop_top
+
+loop_end:
+    load_const 0
+    halt
+
+pcg32_next:
+    ; xorshifted = (((state >> 18) ^ state) >> 27) & 0xFFFFFFFF
+    load_local 0
+    load_const 18
+    shr
+    load_local 0
+    xor
+    load_const 27
+    shr
+    load_const 4294967295
+    and
+    store_local 3
+
+    ; rot = state >> 59  (always 0..31, since it's the top 5 bits of a 64-bit value)
+    load_local 0
+    load_const 59
+    shr
+    store_local 4
+
+    ; output = rotr32(xorshifted, rot)
+    ;        = ((xorshifted >> rot) | (xorshifted << ((32-rot) & 31))) & 0xFFFFFFFF
+    load_local 3
+    load_local 4
+    shr
+    load_local 3
+    load_const 32
+    load_local 4
+    sub
+    load_const 31
+    and
+    shl
+    or
+    load_const 4294967295
+    and
+    store_local 5
+
+    ; state = state * 6364136223846793005 + inc   (wrapping)
+    load_local 0
+    load_const 6364136223846793005
+    mul_wrap
+    load_local 1
+    add_wrap
+    store_local 0
+
+    load_local 5
+    ret

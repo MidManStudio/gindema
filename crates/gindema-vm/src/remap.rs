@@ -87,6 +87,7 @@ pub fn remap_program(program: &Program, new_map: &OpcodeMap) -> Result<Program, 
         code_bit_len: end_bit,
         constants: program.constants().to_vec(),
         local_count: program.local_count(),
+        heap_size: program.heap_size(),
         opcode_map: new_map.clone(),
         fluff_seed: program.fluff_seed(),
     })
@@ -102,10 +103,13 @@ mod tests {
     fn scrambled_map() -> OpcodeMap {
         let mut raw_values = [0u8; crate::opcode::OPCODE_COUNT];
         for (i, v) in raw_values.iter_mut().enumerate() {
-            // Spread the 17 opcodes out across the 64-slot space instead of
-            // a tight 0..=16 block, and in reverse order, so the test can't
-            // pass by accident if remapping silently no-ops.
-            *v = (63 - i * 3) as u8;
+            // Spread the opcodes out across the high end of the 64-slot
+            // space instead of a tight 0..OPCODE_COUNT block, and in
+            // reverse order, so the test can't pass by accident if
+            // remapping silently no-ops. `63 - i` (not `63 - i * 3`, which
+            // overflows once OPCODE_COUNT exceeds ~21) stays in range for
+            // any OPCODE_COUNT up to 64.
+            *v = (63 - i) as u8;
         }
         OpcodeMap::from_permutation(raw_values).unwrap()
     }
@@ -189,6 +193,16 @@ mod tests {
         let map = OpcodeMap::identity();
         let remapped = remap_program(&program, &map).unwrap();
         assert_eq!(remapped.code_bytes(), program.code_bytes());
+    }
+
+    #[test]
+    fn remapping_preserves_heap_size() {
+        let mut b = ProgramBuilder::new(0);
+        b.with_heap(99);
+        b.halt();
+        let original = b.build().unwrap();
+        let remapped = remap_program(&original, &scrambled_map()).unwrap();
+        assert_eq!(remapped.heap_size(), 99);
     }
 
     #[test]

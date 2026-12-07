@@ -58,6 +58,33 @@ pub enum Instr {
     /// See [`OpCode::JumpIfFalse`]. The operand is a label created by
     /// [`ProgramBuilder::new_label`].
     JumpIfFalse(LabelId),
+    /// See [`OpCode::LoadHeap`].
+    LoadHeap,
+    /// See [`OpCode::StoreHeap`].
+    StoreHeap,
+    /// See [`OpCode::Call`]. The operand is a label created by
+    /// [`ProgramBuilder::new_label`], the same as [`Instr::Jump`].
+    Call(LabelId),
+    /// See [`OpCode::Return`].
+    Return,
+    /// See [`OpCode::AddWrap`].
+    AddWrap,
+    /// See [`OpCode::MulWrap`].
+    MulWrap,
+    /// See [`OpCode::And`].
+    And,
+    /// See [`OpCode::Or`].
+    Or,
+    /// See [`OpCode::Xor`].
+    Xor,
+    /// See [`OpCode::Shl`].
+    Shl,
+    /// See [`OpCode::Shr`].
+    Shr,
+    /// See [`OpCode::RotL`].
+    RotL,
+    /// See [`OpCode::RotR`].
+    RotR,
 }
 
 impl Instr {
@@ -80,6 +107,19 @@ impl Instr {
             Self::StoreLocal(_) => OpCode::StoreLocal,
             Self::Jump(_) => OpCode::Jump,
             Self::JumpIfFalse(_) => OpCode::JumpIfFalse,
+            Self::LoadHeap => OpCode::LoadHeap,
+            Self::StoreHeap => OpCode::StoreHeap,
+            Self::Call(_) => OpCode::Call,
+            Self::Return => OpCode::Return,
+            Self::AddWrap => OpCode::AddWrap,
+            Self::MulWrap => OpCode::MulWrap,
+            Self::And => OpCode::And,
+            Self::Or => OpCode::Or,
+            Self::Xor => OpCode::Xor,
+            Self::Shl => OpCode::Shl,
+            Self::Shr => OpCode::Shr,
+            Self::RotL => OpCode::RotL,
+            Self::RotR => OpCode::RotR,
         }
     }
 
@@ -89,7 +129,9 @@ impl Instr {
         match self {
             Self::LoadConst(idx) => Some(u64::from(idx)),
             Self::LoadLocal(slot) | Self::StoreLocal(slot) => Some(u64::from(slot)),
-            Self::Jump(LabelId(l)) | Self::JumpIfFalse(LabelId(l)) => Some(resolved_labels[l]),
+            Self::Jump(LabelId(l)) | Self::JumpIfFalse(LabelId(l)) | Self::Call(LabelId(l)) => {
+                Some(resolved_labels[l])
+            }
             _ => None,
         }
     }
@@ -139,6 +181,14 @@ pub struct Program {
     pub(crate) code_bit_len: u64,
     pub(crate) constants: Vec<Value>,
     pub(crate) local_count: u8,
+    /// The number of [`Value`] slots [`OpCode::LoadHeap`]/[`OpCode::StoreHeap`]
+    /// can address, `0..heap_size`. `0` (the default, from
+    /// [`ProgramBuilder::new`] unless [`ProgramBuilder::with_heap`] is
+    /// called) means the program uses no heap at all — every
+    /// `LoadHeap`/`StoreHeap` in such a program fails with
+    /// [`crate::VmError::InvalidHeapAddr`] the moment it runs, the same as
+    /// any other out-of-range address.
+    pub(crate) heap_size: u32,
     pub(crate) opcode_map: OpcodeMap,
     /// `Some(seed)` if this program's stream has been interleaved with
     /// state-dependent fluff bits (see [`crate::interleave_fluff`]/
@@ -157,6 +207,12 @@ impl Program {
     /// The number of local slots this program declared.
     pub fn local_count(&self) -> u8 {
         self.local_count
+    }
+
+    /// The number of heap slots this program declared (see
+    /// [`ProgramBuilder::with_heap`]) — `0` if it uses no heap.
+    pub fn heap_size(&self) -> u32 {
+        self.heap_size
     }
 
     /// The length of the encoded bytecode stream, in bytes (after
@@ -231,18 +287,32 @@ pub struct ProgramBuilder {
     label_targets: Vec<Option<usize>>,
     constants: Vec<Value>,
     local_count: u8,
+    heap_size: u32,
 }
 
 impl ProgramBuilder {
     /// Starts a new, empty program with `local_count` local slots (all
-    /// initialized to `Value::Int(0)` when the program runs).
+    /// initialized to `Value::Int(0)` when the program runs) and no heap
+    /// (see [`ProgramBuilder::with_heap`] to declare one).
     pub fn new(local_count: u8) -> Self {
         Self {
             instrs: Vec::new(),
             label_targets: Vec::new(),
             constants: Vec::new(),
             local_count,
+            heap_size: 0,
         }
+    }
+
+    /// Declares `size` [`Value`] slots for [`OpCode::LoadHeap`]/
+    /// [`OpCode::StoreHeap`] to address, `0..size`, all starting at
+    /// `Value::Int(0)` — the heap's own equivalent of [`ProgramBuilder::new`]'s
+    /// local-slot count. Calling this more than once simply overwrites the
+    /// earlier size (last call wins), matching every other builder setting
+    /// here rather than erroring.
+    pub fn with_heap(&mut self, size: u32) -> &mut Self {
+        self.heap_size = size;
+        self
     }
 
     /// Creates a new, as-yet-unplaced label.
@@ -347,6 +417,59 @@ impl ProgramBuilder {
     pub fn jump_if_false(&mut self, target: LabelId) -> &mut Self {
         self.emit(Instr::JumpIfFalse(target))
     }
+    /// See [`OpCode::LoadHeap`].
+    pub fn load_heap(&mut self) -> &mut Self {
+        self.emit(Instr::LoadHeap)
+    }
+    /// See [`OpCode::StoreHeap`].
+    pub fn store_heap(&mut self) -> &mut Self {
+        self.emit(Instr::StoreHeap)
+    }
+    /// See [`OpCode::Call`].
+    pub fn call(&mut self, target: LabelId) -> &mut Self {
+        self.emit(Instr::Call(target))
+    }
+    /// See [`OpCode::Return`]. Named `ret` rather than `return` — the
+    /// latter is a Rust keyword and can't be a method name.
+    pub fn ret(&mut self) -> &mut Self {
+        self.emit(Instr::Return)
+    }
+    /// See [`OpCode::AddWrap`].
+    pub fn add_wrap(&mut self) -> &mut Self {
+        self.emit(Instr::AddWrap)
+    }
+    /// See [`OpCode::MulWrap`].
+    pub fn mul_wrap(&mut self) -> &mut Self {
+        self.emit(Instr::MulWrap)
+    }
+    /// See [`OpCode::And`].
+    pub fn and(&mut self) -> &mut Self {
+        self.emit(Instr::And)
+    }
+    /// See [`OpCode::Or`].
+    pub fn or(&mut self) -> &mut Self {
+        self.emit(Instr::Or)
+    }
+    /// See [`OpCode::Xor`].
+    pub fn xor(&mut self) -> &mut Self {
+        self.emit(Instr::Xor)
+    }
+    /// See [`OpCode::Shl`].
+    pub fn shl(&mut self) -> &mut Self {
+        self.emit(Instr::Shl)
+    }
+    /// See [`OpCode::Shr`].
+    pub fn shr(&mut self) -> &mut Self {
+        self.emit(Instr::Shr)
+    }
+    /// See [`OpCode::RotL`].
+    pub fn rotl(&mut self) -> &mut Self {
+        self.emit(Instr::RotL)
+    }
+    /// See [`OpCode::RotR`].
+    pub fn rotr(&mut self) -> &mut Self {
+        self.emit(Instr::RotR)
+    }
 
     /// Resolves every label and bit-packs the instruction stream into a
     /// [`Program`].
@@ -417,6 +540,7 @@ impl ProgramBuilder {
             code_bit_len: total_bits,
             constants,
             local_count: self.local_count,
+            heap_size: self.heap_size,
             opcode_map: OpcodeMap::identity(),
             fluff_seed: None,
         })
@@ -452,6 +576,23 @@ mod tests {
         // (to the bit offset right after the jump instruction) rather than
         // erroring.
         assert!(b.build().is_ok());
+    }
+
+    #[test]
+    fn heap_size_defaults_to_zero_and_with_heap_sets_it() {
+        let program = ProgramBuilder::new(0).halt().build().unwrap();
+        assert_eq!(program.heap_size(), 0);
+
+        let mut b = ProgramBuilder::new(0);
+        b.with_heap(100).halt();
+        assert_eq!(b.build().unwrap().heap_size(), 100);
+    }
+
+    #[test]
+    fn calling_with_heap_twice_the_last_call_wins() {
+        let mut b = ProgramBuilder::new(0);
+        b.with_heap(10).with_heap(20).halt();
+        assert_eq!(b.build().unwrap().heap_size(), 20);
     }
 
     #[test]
