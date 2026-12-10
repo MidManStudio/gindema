@@ -85,6 +85,12 @@ pub enum Instr {
     RotL,
     /// See [`OpCode::RotR`].
     RotR,
+    /// See [`OpCode::SubWrap`].
+    SubWrap,
+    /// See [`OpCode::UDiv`].
+    UDiv,
+    /// See [`OpCode::URem`].
+    URem,
 }
 
 impl Instr {
@@ -120,6 +126,9 @@ impl Instr {
             Self::Shr => OpCode::Shr,
             Self::RotL => OpCode::RotL,
             Self::RotR => OpCode::RotR,
+            Self::SubWrap => OpCode::SubWrap,
+            Self::UDiv => OpCode::UDiv,
+            Self::URem => OpCode::URem,
         }
     }
 
@@ -465,6 +474,18 @@ impl ProgramBuilder {
     /// See [`OpCode::RotL`].
     pub fn rotl(&mut self) -> &mut Self {
         self.emit(Instr::RotL)
+    }
+    /// See [`OpCode::SubWrap`].
+    pub fn sub_wrap(&mut self) -> &mut Self {
+        self.emit(Instr::SubWrap)
+    }
+    /// See [`OpCode::UDiv`].
+    pub fn udiv(&mut self) -> &mut Self {
+        self.emit(Instr::UDiv)
+    }
+    /// See [`OpCode::URem`].
+    pub fn urem(&mut self) -> &mut Self {
+        self.emit(Instr::URem)
     }
     /// See [`OpCode::RotR`].
     pub fn rotr(&mut self) -> &mut Self {

@@ -1,0 +1,15 @@
+[package]
+name = "gindema-cc"
+version = "0.0.1"
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+description = "Compiler for a restricted, real C subset, emitting gindema-vm bytecode."
+publish = false
+
+[dependencies]
+gindema-vm = { path = "../gindema-vm" }
+logos = "0.16"
+
+[lints]
+workspace = true

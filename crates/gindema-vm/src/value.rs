@@ -180,6 +180,51 @@ impl Value {
         }
     }
 
+    /// Subtracts two `Int`s, wrapping on overflow instead of erroring. Same
+    /// shape as [`Value::wrapping_add`]. See [`crate::OpCode::SubWrap`].
+    ///
+    /// # Errors
+    /// [`VmError::TypeMismatch`] on anything but `Int`.
+    pub fn wrapping_sub(self, other: Self) -> Result<Self, VmError> {
+        match (self.as_int(), other.as_int()) {
+            (Some(a), Some(b)) => Ok(Self::Int(a.wrapping_sub(b))),
+            _ => Err(VmError::TypeMismatch),
+        }
+    }
+
+    /// Unsigned division: both operands' raw 64-bit patterns reinterpreted
+    /// as `u64` before dividing. Deliberately separate from [`Value::try_div`]
+    /// — unlike the bitwise ops, signed and unsigned division compute
+    /// different quotients from the same bit pattern, so one opcode can't
+    /// serve both. See [`crate::OpCode::UDiv`].
+    ///
+    /// # Errors
+    /// [`VmError::TypeMismatch`] on anything but `Int`.
+    /// [`VmError::DivisionByZero`] if `other`'s pattern is zero. Unsigned
+    /// division has no overflow case (unlike signed `i64::MIN / -1`), so
+    /// that's the only error here.
+    pub fn try_udiv(self, other: Self) -> Result<Self, VmError> {
+        match (self.as_int(), other.as_int()) {
+            (Some(_), Some(0)) => Err(VmError::DivisionByZero),
+            (Some(a), Some(b)) => Ok(Self::Int((a as u64 / b as u64) as i64)),
+            _ => Err(VmError::TypeMismatch),
+        }
+    }
+
+    /// Unsigned remainder, same reinterpretation as [`Value::try_udiv`]. See
+    /// [`crate::OpCode::URem`].
+    ///
+    /// # Errors
+    /// [`VmError::TypeMismatch`] on anything but `Int`.
+    /// [`VmError::DivisionByZero`] if `other`'s pattern is zero.
+    pub fn try_urem(self, other: Self) -> Result<Self, VmError> {
+        match (self.as_int(), other.as_int()) {
+            (Some(_), Some(0)) => Err(VmError::DivisionByZero),
+            (Some(a), Some(b)) => Ok(Self::Int((a as u64 % b as u64) as i64)),
+            _ => Err(VmError::TypeMismatch),
+        }
+    }
+
     /// Bitwise AND of two `Int`s' raw patterns. See [`crate::OpCode::And`].
     /// Named `try_bit_and`, not `bitand` — the latter is confusable with
     /// `std::ops::BitAnd::bitand`, which clippy (rightly) flags even though
@@ -380,6 +425,70 @@ mod tests {
         );
         assert_eq!(
             Value::Bool(true).wrapping_mul(Value::Int(1)),
+            Err(VmError::TypeMismatch)
+        );
+    }
+
+    #[test]
+    fn wrapping_sub_wraps_instead_of_erroring() {
+        assert_eq!(
+            Value::Int(i64::MIN).wrapping_sub(Value::Int(1)),
+            Ok(Value::Int(i64::MAX))
+        );
+        assert_eq!(Value::Int(5).wrapping_sub(Value::Int(3)), Ok(Value::Int(2)));
+    }
+
+    #[test]
+    fn wrapping_sub_rejects_float_and_bool() {
+        assert_eq!(
+            Value::Float(1.0).wrapping_sub(Value::Int(1)),
+            Err(VmError::TypeMismatch)
+        );
+        assert_eq!(
+            Value::Bool(true).wrapping_sub(Value::Int(1)),
+            Err(VmError::TypeMismatch)
+        );
+    }
+
+    #[test]
+    fn udiv_and_urem_reinterpret_the_bit_pattern_as_unsigned() {
+        // -1i64's bit pattern is u64::MAX, so dividing it unsigned by 2 is
+        // u64::MAX / 2 -- not the signed answer (-1 / 2 == 0), which is what
+        // this specifically checks the unsigned path avoids.
+        assert_eq!(
+            Value::Int(-1).try_udiv(Value::Int(2)),
+            Ok(Value::Int((u64::MAX / 2) as i64))
+        );
+        assert_eq!(
+            Value::Int(-1).try_urem(Value::Int(2)),
+            Ok(Value::Int((u64::MAX % 2) as i64))
+        );
+        // Ordinary non-negative case: same bit pattern either way, so it
+        // matches signed division too.
+        assert_eq!(Value::Int(7).try_udiv(Value::Int(2)), Ok(Value::Int(3)));
+        assert_eq!(Value::Int(7).try_urem(Value::Int(2)), Ok(Value::Int(1)));
+    }
+
+    #[test]
+    fn udiv_and_urem_reject_division_by_zero() {
+        assert_eq!(
+            Value::Int(5).try_udiv(Value::Int(0)),
+            Err(VmError::DivisionByZero)
+        );
+        assert_eq!(
+            Value::Int(5).try_urem(Value::Int(0)),
+            Err(VmError::DivisionByZero)
+        );
+    }
+
+    #[test]
+    fn udiv_and_urem_reject_float_and_bool() {
+        assert_eq!(
+            Value::Float(1.0).try_udiv(Value::Int(1)),
+            Err(VmError::TypeMismatch)
+        );
+        assert_eq!(
+            Value::Bool(true).try_urem(Value::Int(1)),
             Err(VmError::TypeMismatch)
         );
     }

@@ -4,7 +4,7 @@
 // ============================================================================
 
 /// Width, in bits, of the opcode field at the start of every instruction.
-/// 6 bits allows 64 distinct opcodes; 30 are defined so far (see [`OpCode`]).
+/// 6 bits allows 64 distinct opcodes; 33 are defined so far (see [`OpCode`]).
 pub const OPCODE_WIDTH: u32 = 6;
 /// Width, in bits, of `LoadConst`'s constant-pool-index operand.
 pub const CONST_INDEX_WIDTH: u32 = 16;
@@ -14,7 +14,7 @@ pub const LOCAL_SLOT_WIDTH: u32 = 8;
 /// absolute bit offset into the program's own bytecode stream.
 pub const JUMP_TARGET_WIDTH: u32 = 32;
 /// The number of opcodes [`OpCode`] defines — the length of [`OpCode::ALL`].
-pub const OPCODE_COUNT: usize = 30;
+pub const OPCODE_COUNT: usize = 33;
 
 /// gindema-vm's own instruction set. Invented for this project specifically,
 /// not modeled on any real bytecode VM's numbering or mnemonics — see
@@ -117,6 +117,27 @@ pub enum OpCode {
     /// Pops `b` (rotate amount, masked to `0..64`), then `a`; pushes `a`'s
     /// 64-bit pattern rotated right by `b` bits (`Int` only).
     RotR = 29,
+    /// Pops `b`, then `a`; pushes `a - b`, wrapping on `i64` overflow instead
+    /// of erroring (`Int` only). Same shape as [`OpCode::AddWrap`] — kept
+    /// separate from [`OpCode::Sub`], which keeps erroring. See
+    /// `docs/gindema-vm.md`'s "v3: gindema-cc primitives" section for why a
+    /// real C subset needs this (every `-` on a 32-bit C integer type wraps,
+    /// not traps).
+    SubWrap = 30,
+    /// Pops `b`, then `a`; pushes `a / b` with both operands' raw 64-bit
+    /// patterns reinterpreted as `u64` (unsigned division) — not the same
+    /// result as [`OpCode::Div`] on the same bit patterns, unlike the
+    /// bitwise ops, which read the same either way. `Int` only.
+    ///
+    /// # Errors
+    /// [`crate::VmError::DivisionByZero`] if `b`'s pattern is zero.
+    UDiv = 31,
+    /// Pops `b`, then `a`; pushes `a % b` with the same unsigned
+    /// reinterpretation as [`OpCode::UDiv`]. `Int` only.
+    ///
+    /// # Errors
+    /// [`crate::VmError::DivisionByZero`] if `b`'s pattern is zero.
+    URem = 32,
 }
 
 impl OpCode {
@@ -156,6 +177,9 @@ impl OpCode {
         Self::Shr,
         Self::RotL,
         Self::RotR,
+        Self::SubWrap,
+        Self::UDiv,
+        Self::URem,
     ];
 
     /// The numeric encoding written to the bytecode stream.
@@ -197,6 +221,9 @@ impl OpCode {
             27 => Self::Shr,
             28 => Self::RotL,
             29 => Self::RotR,
+            30 => Self::SubWrap,
+            31 => Self::UDiv,
+            32 => Self::URem,
             _ => return None,
         })
     }
@@ -230,7 +257,10 @@ impl OpCode {
             | Self::Shl
             | Self::Shr
             | Self::RotL
-            | Self::RotR => 0,
+            | Self::RotR
+            | Self::SubWrap
+            | Self::UDiv
+            | Self::URem => 0,
         }
     }
 }
@@ -241,7 +271,7 @@ mod tests {
 
     #[test]
     fn every_defined_opcode_round_trips_through_its_byte() {
-        for byte in 0..=29u8 {
+        for byte in 0..=32u8 {
             let op = OpCode::from_u8(byte).unwrap_or_else(|| panic!("opcode {byte} should decode"));
             assert_eq!(op.to_u8(), byte);
         }
@@ -249,14 +279,14 @@ mod tests {
 
     #[test]
     fn an_undefined_byte_does_not_decode() {
-        assert_eq!(OpCode::from_u8(30), None);
+        assert_eq!(OpCode::from_u8(33), None);
         assert_eq!(OpCode::from_u8(63), None);
         assert_eq!(OpCode::from_u8(255), None);
     }
 
     #[test]
     fn every_opcode_fits_the_opcode_width() {
-        for byte in 0..=29u8 {
+        for byte in 0..=32u8 {
             assert!((byte as u32) < (1 << OPCODE_WIDTH));
         }
     }
@@ -264,7 +294,7 @@ mod tests {
     #[test]
     fn all_contains_every_decodable_opcode_exactly_once() {
         assert_eq!(OpCode::ALL.len(), OPCODE_COUNT);
-        for byte in 0..=29u8 {
+        for byte in 0..=32u8 {
             let op = OpCode::from_u8(byte).unwrap();
             assert_eq!(
                 OpCode::ALL.iter().filter(|o| **o == op).count(),
@@ -296,6 +326,9 @@ mod tests {
             OpCode::Shr,
             OpCode::RotL,
             OpCode::RotR,
+            OpCode::SubWrap,
+            OpCode::UDiv,
+            OpCode::URem,
         ] {
             assert_eq!(op.operand_width(), 0);
         }

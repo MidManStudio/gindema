@@ -72,27 +72,41 @@ written in gindema-vm assembly, using the heap, a subroutine call, and the
 wrapping/bitwise ops all in the one program, cross-checked against a Rust
 reference across 206 seed pairs and 412,618 real generated outputs.
 
+**v3 (this pass): `SubWrap`/`UDiv`/`URem`** — three more primitives found
+missing while scoping `gindema-cc` (a compiler for a restricted real-C
+subset, emitting into this VM — see `docs/gindema-cc.md`), not part of the
+v2 plan. `SubWrap` is the same wrapping-vs-checked split v2's `AddWrap`/
+`MulWrap` already made, just for subtraction (every `-` on a 32-bit C
+integer type wraps, not traps). `UDiv`/`URem` are a *new* kind of gap: v2's
+bitwise ops (`And`/`Or`/`Xor`/`Shl`/`RotL`/`RotR`) read the same 64-bit
+pattern identically whether it's meant as signed or unsigned, so one
+opcode serves both — but signed and unsigned *division* compute genuinely
+different quotients from the same bit pattern, so `Div` alone can't serve
+a C compiler needing both `int` and `unsigned int` division. See
+`value.rs`'s and `opcode.rs`'s own v3 notes below for the exact semantics.
+
 ## Instruction set
 
-30 opcodes, 0-29 (see `opcode.rs` for the exact encoding and bit widths):
+33 opcodes, 0-32 (see `opcode.rs` for the exact encoding and bit widths):
 `Halt`, `Pop`, `Dup`, `Swap`, `Add`, `Sub`, `Mul`, `Div`, `Neg`, `Not`, `Eq`,
 `Lt`, `LoadConst`, `LoadLocal`, `StoreLocal`, `Jump`, `JumpIfFalse`,
 `LoadHeap`, `StoreHeap`, `Call`, `Return`, `AddWrap`, `MulWrap`, `And`,
-`Or`, `Xor`, `Shl`, `Shr`, `RotL`, `RotR` (the last 13, from `LoadHeap` on,
-are v2's addition — see "Instruction set" additions under `vm.rs`/
-`value.rs` below). Invented for this project specifically — not modeled on
-any real ISA's numbering or mnemonics, so there's no shared alphabet with
-JVM bytecode, CPython bytecode, WASM, x86, or anything else a decompiler's
-heuristics might be trained on.
+`Or`, `Xor`, `Shl`, `Shr`, `RotL`, `RotR`, `SubWrap`, `UDiv`, `URem` (the
+13 from `LoadHeap` through `RotR` are v2's addition, the last 3
+(`SubWrap`/`UDiv`/`URem`) are v3's — see "Instruction set" additions under
+`vm.rs`/`value.rs` below). Invented for this project specifically — not
+modeled on any real ISA's numbering or mnemonics, so there's no shared
+alphabet with JVM bytecode, CPython bytecode, WASM, x86, or anything else
+a decompiler's heuristics might be trained on.
 
 Values are `Int(i64)`, `Float(f64)`, or `Bool(bool)` — deliberately small for
-this pass (see "Known limits" below). Every v2 opcode is `Int`-only: the
-wrapping and bitwise ops all operate on `Int`'s own two's-complement bit
-pattern (reinterpreted as unsigned where that matters — `Shr`, in
-particular, is a *logical* shift, not arithmetic), rather than adding a
-separate unsigned `Value` kind — see `value.rs`'s section below for why
-that was the chosen answer to the open question the v2 plan left on this
-point.
+this pass (see "Known limits" below). Every v2 and v3 opcode is `Int`-only:
+the wrapping, bitwise, and unsigned-division ops all operate on `Int`'s own
+two's-complement bit pattern (reinterpreted as unsigned where that
+matters — `Shr`, in particular, is a *logical* shift, not arithmetic),
+rather than adding a separate unsigned `Value` kind — see `value.rs`'s
+section below for why that was the chosen answer to the open question the
+v2 plan left on this point.
 
 ## Modules
 
@@ -104,13 +118,16 @@ wiring, flat re-exports.
 **What it does:** `assemble(&str) -> Result<Program, AsmError>` and
 `AsmError`. A minimal textual assembly language: one instruction per line,
 `;` line comments, an optional `.locals N` directive (defaults to `0`),
-`name:` labels, and the same 30 mnemonics as `ProgramBuilder`'s emitter
+`name:` labels, and the same 33 mnemonics as `ProgramBuilder`'s emitter
 methods (`halt`, `pop`, `dup`, `swap`, `add`, `sub`, `mul`, `div`, `neg`,
 `not`, `eq`, `lt`, `load_heap`, `store_heap`, `ret`, `add_wrap`, `mul_wrap`,
-`and`, `or`, `xor`, `shl`, `shr`, `rotl`, `rotr`, `load_const <literal>`,
-`load_local <slot>`, `store_local <slot>`, `jump <label>`,
-`jump_if_false <label>`, `call <label>`) — see the module's own doc comment
-(reproduced in the doctest below) for the full syntax.
+`and`, `or`, `xor`, `shl`, `shr`, `rotl`, `rotr`, `sub_wrap`, `udiv`,
+`urem`, `load_const <literal>`, `load_local <slot>`, `store_local <slot>`,
+`jump <label>`, `jump_if_false <label>`, `call <label>`) — see the
+module's own doc comment (reproduced in the doctest below) for the full
+syntax. **v3:** `sub_wrap`/`udiv`/`urem` added as plain `no_operand!`
+mnemonics, the same way every other zero-operand instruction already was —
+no new parsing machinery, same macro.
 
 **v2: `.heap N` directive.** Same shape as `.locals N` — optional, defaults
 to `0`, at most one per source (`AsmError::DuplicateDirective`), parsed by
@@ -240,6 +257,30 @@ all-ones pattern makes the sign-extension-vs-zero-fill difference
 unmistakable), and rotate-left-then-rotate-right-by-the-same-amount
 recovering the original value.
 
+**v3: `wrapping_sub`, `try_udiv`, `try_urem`.** `wrapping_sub` is `Int`
+subtraction that wraps instead of erroring, same shape as
+`try_wrapping_add`/`try_wrapping_mul` (kept a `wrapping_` name rather than
+`try_wrapping_sub`, matching those two's own already-established naming,
+not a new convention). `try_udiv`/`try_urem` reinterpret *both* operands'
+raw bit patterns as `u64` before dividing/remaindering, then cast the
+`u64` result back to `Int`'s `i64` storage — deliberately separate from
+`try_div` (see the Instruction set section above for why signed and
+unsigned division can't share one opcode the way the bitwise ops do).
+Unsigned division has no overflow case analogous to signed `i64::MIN /
+-1`, so `DivisionByZero` (on a zero divisor) is the only error either can
+return.
+
+**Tests:** inline, added to the existing file. `wrapping_sub` wrapping at
+`i64::MIN` and giving the ordinary answer otherwise, and rejecting
+`Float`/`Bool` same as the other wrapping ops. `try_udiv`/`try_urem`
+demonstrated on `-1` specifically (its all-ones bit pattern reinterprets
+as `u64::MAX`, so dividing/remaindering it unsigned by `2` gives an answer
+nothing like signed `-1 / 2`/`-1 % 2` would — the same kind of
+unmistakable-on-purpose test case `try_shift_right`'s logical-vs-arithmetic
+test above uses), the ordinary non-negative case matching signed division
+(same bits, same answer, when neither operand is negative), and division
+by zero still erroring the same way `try_div`'s does.
+
 ### `opcode.rs`
 **What it does:** `OpCode` (the 30 variants above, `#[repr(u8)]`), the bit
 width constants (`OPCODE_WIDTH = 6`, `CONST_INDEX_WIDTH = 16`,
@@ -257,8 +298,14 @@ run time (`heap[i*w+j]`, not just a fixed compile-time slot). 13 new
 opcodes (17 to 29), `OPCODE_COUNT` 17 → 30, still well under the 64-opcode
 ceiling `OPCODE_WIDTH`'s 6 bits allow.
 
-**Tests:** inline. Every defined byte 0-29 round-trips through
-`from_u8`/`to_u8`; undefined bytes (30, 63, 255) don't decode; every opcode's
+**v3:** `SubWrap`/`UDiv`/`URem` (30-32), all no-operand (both operands and
+the result live entirely on the value stack, same as `Sub`/`Div` already
+do) — folded straight into the same no-operand `operand_width` match arm
+every other zero-operand opcode shares. `OPCODE_COUNT` 30 → 33, still well
+under the 64-opcode ceiling.
+
+**Tests:** inline. Every defined byte 0-32 round-trips through
+`from_u8`/`to_u8`; undefined bytes (33, 63, 255) don't decode; every opcode's
 numeric value fits `OPCODE_WIDTH` bits; `operand_width` matches the declared
 constants per opcode, including `Call`'s `JUMP_TARGET_WIDTH` and every new
 no-operand opcode's `0`.
@@ -539,6 +586,11 @@ latter is a Rust keyword.
 **Tests:** inline (existing, listed above) plus: `heap_size` defaults to
 `0` and `with_heap` sets it; calling `with_heap` twice, the last call wins.
 
+**v3:** three more emitter methods (`sub_wrap`, `udiv`, `urem`), same
+shape as the v2 ones directly above — no new builder machinery, just more
+one-line `Instr`-emitting methods and three more `Instr`/`OpCode` match
+arms.
+
 **Tests:** inline. An empty (`halt`-only) program's byte length; an
 unplaced label failing `build` with `UnresolvedLabel`; a label placed at the
 very end still resolving; the 16-bit constant-pool index limit being
@@ -628,6 +680,10 @@ limit, so depth gets its own, separate, much smaller cap
 exactly like `Add`/`Sub`/etc. already did — no new dispatch machinery
 needed, just nine new one-line match arms calling `value.rs`'s new
 methods. See `value.rs`'s section above for what each one actually does.
+
+**v3:** `SubWrap`/`UDiv`/`URem` dispatch the same way, through the same
+`binary` helper — three more one-line match arms, same pattern, no new
+machinery here either.
 
 **v2: step counting for benchmarking.** A new `steps: u64` field (separate
 from the step-limit check's own local counter, which it replaces) persists
@@ -813,15 +869,18 @@ reference's own sanity check, described above).
   caller's own `y * width + x`, not something this crate computes or
   validates the shape of. No heap growth after a program starts running
   either: size is fixed at `Program::heap_size`, set once at build time.
-- **No `u32`/unsigned `Value` kind.** The wrapping and bitwise opcodes
-  (v2) all reuse `Int`'s own 64-bit two's-complement pattern, reinterpreted
-  as unsigned where that matters (`Shr` is logical, not arithmetic) —
+- **No `u32`/unsigned `Value` kind.** The wrapping, bitwise, and (v3)
+  unsigned-division opcodes all reuse `Int`'s own 64-bit two's-complement
+  pattern, reinterpreted as unsigned where that matters (`Shr` is logical,
+  not arithmetic; `UDiv`/`URem` divide/remainder the pattern as `u64`) —
   correct and sufficient for everything tried so far (including a genuine
   32-bit rotation, built from 64-bit primitives — see
   `pcg32_fill.gasm`'s section above), but there's no dedicated 32-bit or
-  unsigned type, so a program needing one (PCG32's own 32-bit rotation
-  included) has to build it out of 64-bit pieces by hand, as that program
-  does.
+  unsigned type, so a program needing a *32-bit* unsigned result still has
+  to truncate/mask it down by hand (as `gindema-cc`'s codegen does for
+  `unsigned int` — see `docs/gindema-cc.md`); `UDiv`/`URem` themselves
+  already give a correct full-64-bit unsigned division/remainder natively,
+  unlike the 32-bit rotation case, which still needs hand-built pieces.
 - **`gindema-obfuscate`'s control-flow flattening doesn't support `Call`/
   `Return` yet** (v2) — it refuses programs containing either, cleanly,
   rather than silently mis-flattening them (see
@@ -860,21 +919,23 @@ reference's own sanity check, described above).
 ## CI and Workflows
 
 See `.github/workflows/ci.yml` (workspace-wide, workflow_dispatch only).
-`cargo test -p gindema-vm` runs 110 unit tests + 2 integration tests
-(`pcg32_cross_check.rs`, new) + 2 doctests (up from 79 + 2: v2 added 31
-unit tests, spread across every module section above that gained new
-opcodes or fields, plus the 2 new integration tests); `cargo clippy --workspace -- -D warnings` (the project's
-actual CI invocation — no `--all-targets`) and `cargo fmt --check` are both
-clean. Verified in the sandbox on Rust 1.100. `cargo clippy --all-targets`
-(stricter than what CI actually runs) additionally surfaces a pre-existing,
-unrelated gap in `gindema-ffi`'s own test code (undocumented `unsafe`
-blocks in several of its unit tests, from earlier sessions) — not part of
-this delivery's scope, left as found, and not something the project's real
-CI check (without `--all-targets`) would ever catch either way. This crate
-was part of the workspace-wide `cargo test`/`clippy`/`fmt` that `ci.yml`
-ran successfully on the real GitHub Actions runner most recently at commit
+`cargo test -p gindema-vm` runs 116 unit tests + 2 integration tests
+(`pcg32_cross_check.rs`) + 2 doctests (up from 110 + 2: v3 added 6 unit
+tests — `wrapping_sub`/`try_udiv`/`try_urem`'s own inline tests plus one
+VM-level end-to-end test exercising all three through the interpreter;
+79 + 2 before that was v2's own 31-test addition); `cargo clippy
+--workspace -- -D warnings` (the project's actual CI invocation — no
+`--all-targets`) and `cargo fmt --check` are both clean. Verified in the
+sandbox on Rust 1.100. `cargo clippy --all-targets` (stricter than what CI
+actually runs) additionally surfaces a pre-existing, unrelated gap in
+`gindema-ffi`'s own test code (undocumented `unsafe` blocks in several of
+its unit tests, from earlier sessions) — not part of this delivery's
+scope, left as found, and not something the project's real CI check
+(without `--all-targets`) would ever catch either way. This crate was
+part of the workspace-wide `cargo test`/`clippy`/`fmt` that `ci.yml` ran
+successfully on the real GitHub Actions runner most recently at commit
 `3a749e5` (243/245, the 2 failures unrelated to this crate — see
-`gindema-ffi`'s/`mirage-ffmpeg`'s own docs); everything in this v2 pass
+`gindema-ffi`'s/`mirage-ffmpeg`'s own docs); everything from v2 onward
 postdates that run and is sandbox-verified only so far, same as
 `run_with_args` was before it.
 

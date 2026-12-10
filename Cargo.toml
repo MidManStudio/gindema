@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/gindema-common",
   "crates/gindema-vm",
+  "crates/gindema-cc",
   "crates/gindema-obfuscate",
   "crates/gindema-guard",
   "crates/gindema-container",

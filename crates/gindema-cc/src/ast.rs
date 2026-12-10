@@ -1,0 +1,233 @@
+// ============================================================================
+// NOTICE: Full documentation, design decisions, and fix history for this file
+// live in docs/gindema-cc.md, section "ast.rs"
+// ============================================================================
+
+//! gindema-cc's v1 AST. Structural only -- no scope resolution, no slot
+//! numbers, no type-checking results live here; those are codegen's job
+//! (not written yet). Every node carries the 1-based source line it
+//! started on, so a later stage can report an error against it without
+//! needing to re-derive it.
+//!
+//! No pointers, structs, or arrays, matching gindema-cc's v1 scope: an
+//! assignment target is always a bare identifier, and a declared
+//! variable's type is always one of [`crate::types::CType`]'s scalar
+//! kinds.
+
+use crate::types::CType;
+
+/// A unary operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    /// `-x`.
+    Neg,
+    /// `!x` -- logical not, `x` must be `bool`.
+    Not,
+    /// `~x` -- bitwise not.
+    BitNot,
+}
+
+/// A binary operator. Codegen (not written yet) is what decides, from the
+/// operands' [`CType`], whether `/`/`%`/`<`/`>`/`<=`/`>=` compile to
+/// `gindema-vm`'s signed or unsigned forms -- this enum doesn't
+/// distinguish them, since the AST is built before types are checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    /// `+`.
+    Add,
+    /// `-`.
+    Sub,
+    /// `*`.
+    Mul,
+    /// `/`.
+    Div,
+    /// `%`.
+    Mod,
+    /// `<`.
+    Lt,
+    /// `>`.
+    Gt,
+    /// `<=`.
+    Le,
+    /// `>=`.
+    Ge,
+    /// `==`.
+    Eq,
+    /// `!=`.
+    Ne,
+    /// `&&` -- short-circuiting (codegen's job to implement that way; the
+    /// AST just records that it was a logical, not bitwise, and).
+    And,
+    /// `||` -- short-circuiting, same note as [`BinOp::And`].
+    Or,
+    /// `&`.
+    BitAnd,
+    /// `|`.
+    BitOr,
+    /// `^`.
+    BitXor,
+    /// `<<`.
+    Shl,
+    /// `>>`.
+    Shr,
+}
+
+/// An expression, tagged with the line it started on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    /// An integer literal, already as the `i64` [`crate::lexer::Token::IntLit`]
+    /// carried.
+    IntLit(i64, usize),
+    /// `true` or `false`.
+    BoolLit(bool, usize),
+    /// A variable reference.
+    Ident(String, usize),
+    /// A unary operator applied to one operand.
+    Unary(UnOp, Box<Expr>, usize),
+    /// A binary operator applied to two operands, left then right in
+    /// source order (both already evaluated left-to-right by the time
+    /// codegen sees this -- the AST doesn't re-order them).
+    Binary(BinOp, Box<Expr>, Box<Expr>, usize),
+    /// `name = value` -- always a bare identifier target (no pointers, no
+    /// struct fields, no array elements in v1).
+    Assign(String, Box<Expr>, usize),
+    /// `name(args...)` -- a call to another function in the same
+    /// compiled unit. No recursion (matches `gindema-vm`'s flat shared
+    /// locals -- see `docs/gindema-vm.md`), enforced by codegen, not here.
+    Call(String, Vec<Expr>, usize),
+}
+
+impl Expr {
+    /// The line this expression started on, regardless of which variant
+    /// it is.
+    pub fn line(&self) -> usize {
+        match self {
+            Self::IntLit(_, line)
+            | Self::BoolLit(_, line)
+            | Self::Ident(_, line)
+            | Self::Unary(_, _, line)
+            | Self::Binary(_, _, _, line)
+            | Self::Assign(_, _, line)
+            | Self::Call(_, _, line) => *line,
+        }
+    }
+}
+
+/// A statement, tagged with the line it started on. A braced `{ ... }`
+/// block is just `Vec<Stmt>` wherever one appears (a function body, an
+/// `if`/`while`/`for` body) -- there's no separate `Stmt::Block` variant,
+/// since nothing here needs to distinguish "the one statement after an
+/// `if` with no braces" from "a braced block containing one statement";
+/// the parser (not written yet) normalizes both to a one-element `Vec`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    /// An expression evaluated for its side effect (an assignment or a
+    /// call), with its value discarded. The line is the expression's own
+    /// ([`Expr::line`]).
+    Expr(Expr),
+    /// `ty name;` or `ty name = init;`.
+    VarDecl {
+        /// The declared type.
+        ty: CType,
+        /// The variable's name.
+        name: String,
+        /// The initializer, if any.
+        init: Option<Expr>,
+        /// 1-based source line.
+        line: usize,
+    },
+    /// `if (cond) then_branch [else else_branch]`.
+    If {
+        /// The condition. Codegen must coerce this to `bool` if it isn't
+        /// already (see `docs/gindema-cc.md`'s boolean-coercion note) --
+        /// the AST doesn't do that itself.
+        cond: Expr,
+        /// The branch taken when `cond` is true.
+        then_branch: Vec<Stmt>,
+        /// The branch taken when `cond` is false, if an `else` was
+        /// present.
+        else_branch: Option<Vec<Stmt>>,
+        /// 1-based source line.
+        line: usize,
+    },
+    /// `while (cond) body`.
+    While {
+        /// The loop condition, same boolean-coercion note as [`Stmt::If`].
+        cond: Expr,
+        /// The loop body.
+        body: Vec<Stmt>,
+        /// 1-based source line.
+        line: usize,
+    },
+    /// `for (init; cond; step) body`. Each clause is independently
+    /// optional, same as real C (`for (;;)` is a valid infinite loop).
+    For {
+        /// The init clause, if present -- a declaration
+        /// (`for (int i = 0; ...)`) or a bare expression statement
+        /// (`for (i = 0; ...)`), never anything else.
+        init: Option<Box<Stmt>>,
+        /// The condition, if present. Missing means "always true", same
+        /// as real C -- codegen's job, not represented here.
+        cond: Option<Expr>,
+        /// The step expression, if present.
+        step: Option<Expr>,
+        /// The loop body.
+        body: Vec<Stmt>,
+        /// 1-based source line.
+        line: usize,
+    },
+    /// `return;` or `return value;`. `value` is `None` only when the
+    /// enclosing function's return type is `void`; the parser only
+    /// enforces the grammar (0 or 1 expression), not that match --
+    /// checking it against the function's actual return type is
+    /// type-checking, not parsing.
+    Return(Option<Expr>, usize),
+    /// `break;`.
+    Break(usize),
+    /// `continue;`.
+    Continue(usize),
+}
+
+impl Stmt {
+    /// The line this statement started on.
+    pub fn line(&self) -> usize {
+        match self {
+            Self::Expr(e) => e.line(),
+            Self::VarDecl { line, .. }
+            | Self::If { line, .. }
+            | Self::While { line, .. }
+            | Self::For { line, .. }
+            | Self::Return(_, line)
+            | Self::Break(line)
+            | Self::Continue(line) => *line,
+        }
+    }
+}
+
+/// One function parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    /// The parameter's declared type.
+    pub ty: CType,
+    /// The parameter's name.
+    pub name: String,
+}
+
+/// A full function definition -- gindema-cc's top-level unit. There is no
+/// separate "declaration without a body" (a C prototype); every function
+/// the parser produces has one, since gindema-cc compiles single
+/// functions or small groups of them, not whole translation units with
+/// forward declarations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    /// The function's name.
+    pub name: String,
+    /// What it returns -- [`CType::Void`] for nothing.
+    pub return_ty: CType,
+    /// Its parameters, in declared order.
+    pub params: Vec<Param>,
+    /// Its body.
+    pub body: Vec<Stmt>,
+    /// 1-based source line the function's return type started on.
+    pub line: usize,
+}

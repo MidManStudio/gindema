@@ -384,6 +384,9 @@ fn emit(
         "shr" => no_operand!(shr),
         "rotl" => no_operand!(rotl),
         "rotr" => no_operand!(rotr),
+        "sub_wrap" => no_operand!(sub_wrap),
+        "udiv" => no_operand!(udiv),
+        "urem" => no_operand!(urem),
         other => return Err(AsmError::UnknownMnemonic(line, other.to_string())),
     }
     Ok(())

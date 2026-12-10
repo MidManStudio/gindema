@@ -251,6 +251,9 @@ impl Vm {
                 OpCode::Shr => self.binary(Value::try_shift_right)?,
                 OpCode::RotL => self.binary(Value::rotl)?,
                 OpCode::RotR => self.binary(Value::rotr)?,
+                OpCode::SubWrap => self.binary(Value::wrapping_sub)?,
+                OpCode::UDiv => self.binary(Value::try_udiv)?,
+                OpCode::URem => self.binary(Value::try_urem)?,
             }
         }
 
@@ -685,6 +688,56 @@ mod tests {
         let program = b.build().unwrap();
         let mut vm = Vm::new();
         assert_eq!(vm.run(&program).unwrap(), Some(Value::Int(16)));
+    }
+
+    #[test]
+    fn sub_wrap_and_udiv_urem_opcodes_run_through_the_interpreter() {
+        let mut b = ProgramBuilder::new(0);
+        let min = b.add_const(Value::Int(i64::MIN)).unwrap();
+        let one = b.add_const(Value::Int(1)).unwrap();
+        b.load_const(min).load_const(one).sub_wrap();
+        b.halt();
+        let program = b.build().unwrap();
+        let mut vm = Vm::new();
+        assert_eq!(vm.run(&program).unwrap(), Some(Value::Int(i64::MAX)));
+
+        // -1's bit pattern is u64::MAX; unsigned-divided by 2, that's
+        // u64::MAX / 2, which does not fit back in an i64 as a small
+        // positive number the way a naive cast might suggest -- confirming
+        // the interpreter actually goes through the unsigned path, not Div.
+        let mut b = ProgramBuilder::new(0);
+        let neg_one = b.add_const(Value::Int(-1)).unwrap();
+        let two = b.add_const(Value::Int(2)).unwrap();
+        b.load_const(neg_one).load_const(two).udiv();
+        b.halt();
+        let program = b.build().unwrap();
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.run(&program).unwrap(),
+            Some(Value::Int((u64::MAX / 2) as i64))
+        );
+
+        let mut b = ProgramBuilder::new(0);
+        let neg_one = b.add_const(Value::Int(-1)).unwrap();
+        let two = b.add_const(Value::Int(2)).unwrap();
+        b.load_const(neg_one).load_const(two).urem();
+        b.halt();
+        let program = b.build().unwrap();
+        let mut vm = Vm::new();
+        assert_eq!(
+            vm.run(&program).unwrap(),
+            Some(Value::Int((u64::MAX % 2) as i64))
+        );
+
+        // Division by zero still errors, same as the signed opcodes.
+        let mut b = ProgramBuilder::new(0);
+        let five = b.add_const(Value::Int(5)).unwrap();
+        let zero = b.add_const(Value::Int(0)).unwrap();
+        b.load_const(five).load_const(zero).udiv();
+        b.halt();
+        let program = b.build().unwrap();
+        let mut vm = Vm::new();
+        assert_eq!(vm.run(&program), Err(VmError::DivisionByZero));
     }
 
     #[test]
