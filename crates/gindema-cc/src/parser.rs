@@ -13,26 +13,36 @@
 //! function compiles without them, especially a `for` loop's own step
 //! clause, not because they were asked for):
 //! - Prefix and postfix `++`/`--`, restricted to a bare identifier operand
-//!   (v1 has no arrays/pointers, so that's the only operand shape that
-//!   could exist anyway). Both desugar to the same
-//!   `name = name + 1`/`name = name - 1` at parse time -- this loses
-//!   postfix's "returns the *old* value" semantics when the result is
-//!   used as part of a larger expression (`x = i++ + 1`), which is wrong
-//!   C semantics in that specific case. It's exactly right for the
+//!   (not extended to an array element -- `arr[i]++` -- yet, even though
+//!   arrays now exist; see "Also not supported" below). Both desugar to
+//!   the same `name = name + 1`/`name = name - 1` at parse time -- this
+//!   loses postfix's "returns the *old* value" semantics when the result
+//!   is used as part of a larger expression (`x = i++ + 1`), which is
+//!   wrong C semantics in that specific case. It's exactly right for the
 //!   overwhelmingly common case of using either as a bare statement or a
 //!   `for` loop's step clause, where the produced value is discarded
 //!   anyway.
 //! - Compound assignment (`+=`, `-=`, ... `>>=`), desugared to
-//!   `name = name OP rhs`.
+//!   `lvalue = lvalue OP rhs`.
 //!
-//! **Also not supported, a real omission rather than a flagged addition:**
-//! a bare, anonymous nested `{ ... }` block as a statement in its own
-//! right (distinct from the block that's already expected directly after
-//! a function signature, `if`, `while`, or `for`). Rare in practice; adding
-//! it needs an AST change ([`crate::ast::Stmt`] has no `Block` variant)
-//! that didn't seem worth making until something real actually needs it.
+//! **Also not supported, real omissions rather than flagged additions:**
+//! - A bare, anonymous nested `{ ... }` block as a statement in its own
+//!   right (distinct from the block that's already expected directly
+//!   after a function signature, `if`, `while`, or `for`). Rare in
+//!   practice; adding it needs an AST change ([`crate::ast::Stmt`] has no
+//!   `Block` variant) that didn't seem worth making until something real
+//!   actually needs it.
+//! - `++`/`--` on an array element (`arr[i]++`), and an array declared
+//!   with an initializer list (`int arr[3] = {1, 2, 3};` -- a declared
+//!   array always starts zero-filled instead, the same default
+//!   `gindema-vm`'s own heap already has). Neither is a parser-level gap
+//!   specifically -- see `docs/gindema-cc.md`'s notes on arrays for the
+//!   fuller picture, which spans this file and `codegen.rs` together.
+//! - An array's length must be a literal integer (`arr[5]`), not a
+//!   general constant expression (`arr[2 + 3]`) -- `parse_decl_or_expr_stmt`
+//!   below is where that's enforced.
 
-use crate::ast::{BinOp, Expr, Function, Param, Stmt, UnOp};
+use crate::ast::{BinOp, Expr, Function, Lvalue, Param, Stmt, UnOp};
 use crate::error::CcError;
 use crate::lexer::{tokenize, Token};
 use crate::types::{self, CType};
@@ -232,10 +242,12 @@ fn parse_stmt(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Stmt, C
     }
 }
 
-/// A variable declaration (`ty name [= init];`) or an expression used as a
-/// statement (`expr;`) -- whichever the next tokens start. Shared by
-/// `parse_stmt`'s fallback and a `for` loop's own init clause, which has
-/// exactly the same two possible shapes followed by exactly one `;`.
+/// A variable declaration (`ty name [= init];`), an array declaration
+/// (`ty name[len];`), or an expression used as a statement (`expr;`) --
+/// whichever the next tokens start. Shared by `parse_stmt`'s fallback and
+/// a `for` loop's own init clause (which can only ever be the first or
+/// third shape -- a `for` loop can't declare an array in its own init
+/// clause, the same as real C).
 fn parse_decl_or_expr_stmt(
     tokens: &mut &[(Token, usize)],
     eof_line: usize,
@@ -245,6 +257,33 @@ fn parse_decl_or_expr_stmt(
     if let Some(ty) = CType::parse(&mut probe) {
         *tokens = probe;
         let (name, _) = expect_ident(tokens, eof_line)?;
+        if matches!(tokens.first(), Some((Token::LBracket, _))) {
+            bump(tokens);
+            let len = match tokens.first() {
+                Some((Token::IntLit(v), _)) if *v >= 0 => *v as u32,
+                Some((t, l)) => {
+                    return Err(CcError::Parse(
+                        *l,
+                        format!("expected a fixed array length (a non-negative integer literal), found {t:?}"),
+                    ))
+                }
+                None => {
+                    return Err(CcError::Parse(
+                        eof_line,
+                        "expected a fixed array length, found end of input".to_string(),
+                    ))
+                }
+            };
+            bump(tokens);
+            expect(tokens, &Token::RBracket, "']'", eof_line)?;
+            expect(tokens, &Token::Semi, "';'", eof_line)?;
+            return Ok(Stmt::ArrayDecl {
+                elem_ty: ty,
+                name,
+                len,
+                line,
+            });
+        }
         let init = if matches!(tokens.first(), Some((Token::Assign, _))) {
             bump(tokens);
             Some(parse_expr(tokens, eof_line)?)
@@ -357,37 +396,54 @@ fn compound_assign_op(t: &Token) -> Option<BinOp> {
     })
 }
 
-/// `name = value` (right-associative: `a = b = c` is `a = (b = c)`) or a
-/// compound form (`name += value`, desugared to `name = name + value`).
-/// The target is always a bare identifier -- v1 has no other lvalue shape
-/// (no pointers, arrays, or struct fields) -- so this only has to look
-/// one token ahead (an identifier immediately followed by `=` or a
-/// compound-assign token) before committing, rather than parsing a full
-/// sub-expression and checking afterward whether it turned out to be a
-/// valid assignment target.
+/// `lvalue = value` (right-associative: `a = b = c` is `a = (b = c)`) or a
+/// compound form (`lvalue += value`, desugared to
+/// `lvalue = lvalue + value`). Parses the left side as an ordinary
+/// expression first (through the full precedence chain below, same as
+/// any other operand), then -- only if `=` or a compound-assign token
+/// immediately follows -- converts whatever that expression turned out to
+/// be into an [`Lvalue`] via [`expr_to_lvalue`], rather than restricting
+/// upfront what shape can appear there. This is what lets `arr[i] = x`
+/// and `arr[i] += x` work the same way `x = ...`/`x += ...` already did,
+/// without a separate array-specific assignment path: anything
+/// `expr_to_lvalue` accepts is a valid target, and anything else (a
+/// literal, a binary expression, a function call) is a clean parse error
+/// right there instead.
 fn parse_assignment(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Expr, CcError> {
-    if let Some((Token::Ident(name), line)) = tokens.first() {
-        let (name, line) = (name.clone(), *line);
-        if matches!(tokens.get(1), Some((Token::Assign, _))) {
-            let mut rest = &tokens[2..];
-            let value = parse_assignment(&mut rest, eof_line)?;
-            *tokens = rest;
-            return Ok(Expr::Assign(name, Box::new(value), line));
-        }
-        if let Some(op) = tokens.get(1).and_then(|(t, _)| compound_assign_op(t)) {
-            let mut rest = &tokens[2..];
-            let rhs = parse_assignment(&mut rest, eof_line)?;
-            *tokens = rest;
-            let combined = Expr::Binary(
-                op,
-                Box::new(Expr::Ident(name.clone(), line)),
-                Box::new(rhs),
-                line,
-            );
-            return Ok(Expr::Assign(name, Box::new(combined), line));
-        }
+    let left = parse_or(tokens, eof_line)?;
+    if matches!(tokens.first(), Some((Token::Assign, _))) {
+        let line = left.line();
+        let lvalue = expr_to_lvalue(left, line)?;
+        bump(tokens);
+        let value = parse_assignment(tokens, eof_line)?;
+        return Ok(Expr::Assign(lvalue, Box::new(value), line));
     }
-    parse_or(tokens, eof_line)
+    if let Some(op) = tokens.first().and_then(|(t, _)| compound_assign_op(t)) {
+        let line = left.line();
+        let lvalue = expr_to_lvalue(left.clone(), line)?;
+        bump(tokens);
+        let rhs = parse_assignment(tokens, eof_line)?;
+        let combined = Expr::Binary(op, Box::new(left), Box::new(rhs), line);
+        return Ok(Expr::Assign(lvalue, Box::new(combined), line));
+    }
+    Ok(left)
+}
+
+/// Converts an already-parsed [`Expr`] into an [`Lvalue`], for whichever
+/// expression shapes are actually valid assignment targets -- a bare
+/// identifier, or `base[index]` (`base` itself unrestricted in shape
+/// here; see the module doc comment on why codegen is what further
+/// requires it to resolve to a plain declared array). Anything else
+/// (`5 = x`, `(a + b) = x`, `f() = x`) is a clean parse error.
+fn expr_to_lvalue(expr: Expr, line: usize) -> Result<Lvalue, CcError> {
+    match expr {
+        Expr::Ident(name, _) => Ok(Lvalue::Ident(name)),
+        Expr::Index(base, index, _) => Ok(Lvalue::Index(base, index)),
+        other => Err(CcError::Parse(
+            line,
+            format!("invalid assignment target: {other:?}"),
+        )),
+    }
 }
 
 /// Defines a left-associative binary precedence level: `$name` parses one
@@ -498,14 +554,27 @@ fn parse_prefix_incr_decr(
         Box::new(Expr::IntLit(1, line)),
         line,
     );
-    Ok(Expr::Assign(name, Box::new(combined), line))
+    Ok(Expr::Assign(Lvalue::Ident(name), Box::new(combined), line))
 }
 
-/// A primary expression, then `++`/`--` if it directly follows an
-/// identifier (see the module doc comment).
+/// A primary expression, then as many `[index]` subscripts as follow
+/// (chaining lets `matrix[i][j]` parse structurally as
+/// `Index(Index(matrix, i), j)` -- see the module doc comment on why
+/// codegen doesn't yet resolve more than one level of that), then
+/// `++`/`--` if what's left directly after all of those is a bare
+/// identifier (see the module doc comment on why `++`/`--` stays
+/// restricted to that one shape for now, not extended to an array
+/// element too).
 fn parse_postfix(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Expr, CcError> {
-    let primary = parse_primary(tokens, eof_line)?;
-    if let Expr::Ident(name, line) = &primary {
+    let mut expr = parse_primary(tokens, eof_line)?;
+    while matches!(tokens.first(), Some((Token::LBracket, _))) {
+        let line = expr.line();
+        bump(tokens);
+        let index = parse_expr(tokens, eof_line)?;
+        expect(tokens, &Token::RBracket, "']'", eof_line)?;
+        expr = Expr::Index(Box::new(expr), Box::new(index), line);
+    }
+    if let Expr::Ident(name, line) = &expr {
         if matches!(
             tokens.first(),
             Some((Token::PlusPlus, _)) | Some((Token::MinusMinus, _))
@@ -520,10 +589,10 @@ fn parse_postfix(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Expr
                 Box::new(Expr::IntLit(1, line)),
                 line,
             );
-            return Ok(Expr::Assign(name, Box::new(combined), line));
+            return Ok(Expr::Assign(Lvalue::Ident(name), Box::new(combined), line));
         }
     }
-    Ok(primary)
+    Ok(expr)
 }
 
 fn parse_primary(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Expr, CcError> {
@@ -707,9 +776,9 @@ mod tests {
         assert_eq!(
             funcs[0].body[0],
             Stmt::Expr(Expr::Assign(
-                "a".to_string(),
+                Lvalue::Ident("a".to_string()),
                 Box::new(Expr::Assign(
-                    "b".to_string(),
+                    Lvalue::Ident("b".to_string()),
                     Box::new(Expr::IntLit(5, 1)),
                     1
                 )),
@@ -721,7 +790,7 @@ mod tests {
         assert_eq!(
             funcs[0].body[0],
             Stmt::Expr(Expr::Assign(
-                "x".to_string(),
+                Lvalue::Ident("x".to_string()),
                 Box::new(Expr::Binary(
                     BinOp::Add,
                     Box::new(Expr::Ident("x".to_string(), 1)),
@@ -738,7 +807,7 @@ mod tests {
         let post = parse("int f(int i) { i++; return i; }").unwrap();
         let pre = parse("int f(int i) { ++i; return i; }").unwrap();
         let expected = Stmt::Expr(Expr::Assign(
-            "i".to_string(),
+            Lvalue::Ident("i".to_string()),
             Box::new(Expr::Binary(
                 BinOp::Add,
                 Box::new(Expr::Ident("i".to_string(), 1)),
@@ -776,7 +845,7 @@ mod tests {
         assert!(matches!(cond, Some(Expr::Binary(BinOp::Lt, _, _, _))));
         // The step (`i++`) desugars to an assignment, same as the
         // standalone postfix-increment test above.
-        assert!(matches!(step, Some(Expr::Assign(name, _, _)) if name == "i"));
+        assert!(matches!(step, Some(Expr::Assign(Lvalue::Ident(name), _, _)) if name == "i"));
     }
 
     #[test]
@@ -832,6 +901,107 @@ mod tests {
     fn an_unexpected_token_in_an_expression_is_a_parse_error() {
         // `)` can't start an expression at all.
         let err = parse("int f() { return ); }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(1, _)));
+    }
+
+    #[test]
+    fn an_array_declaration_parses() {
+        let funcs = parse("int f() { int arr[5]; return arr[0]; }").unwrap();
+        assert_eq!(
+            funcs[0].body[0],
+            Stmt::ArrayDecl {
+                elem_ty: CType::Int,
+                name: "arr".to_string(),
+                len: 5,
+                line: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn reading_and_writing_an_array_element_parses() {
+        let funcs = parse("int f() { int arr[5]; arr[2] = 9; return arr[2]; }").unwrap();
+        assert_eq!(
+            funcs[0].body[1],
+            Stmt::Expr(Expr::Assign(
+                Lvalue::Index(
+                    Box::new(Expr::Ident("arr".to_string(), 1)),
+                    Box::new(Expr::IntLit(2, 1)),
+                ),
+                Box::new(Expr::IntLit(9, 1)),
+                1,
+            ))
+        );
+        assert_eq!(
+            funcs[0].body[2],
+            Stmt::Return(
+                Some(Expr::Index(
+                    Box::new(Expr::Ident("arr".to_string(), 1)),
+                    Box::new(Expr::IntLit(2, 1)),
+                    1,
+                )),
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn compound_assignment_to_an_array_element_desugars_the_same_way() {
+        let funcs = parse("int f() { int arr[5]; arr[0] += 3; return arr[0]; }").unwrap();
+        assert_eq!(
+            funcs[0].body[1],
+            Stmt::Expr(Expr::Assign(
+                Lvalue::Index(
+                    Box::new(Expr::Ident("arr".to_string(), 1)),
+                    Box::new(Expr::IntLit(0, 1)),
+                ),
+                Box::new(Expr::Binary(
+                    BinOp::Add,
+                    Box::new(Expr::Index(
+                        Box::new(Expr::Ident("arr".to_string(), 1)),
+                        Box::new(Expr::IntLit(0, 1)),
+                        1,
+                    )),
+                    Box::new(Expr::IntLit(3, 1)),
+                    1,
+                )),
+                1,
+            ))
+        );
+    }
+
+    #[test]
+    fn nested_indexing_parses_structurally_even_though_codegen_wont_resolve_it() {
+        // matrix[i][j] parses as Index(Index(matrix, i), j) -- see the
+        // module doc comment on why the parser doesn't restrict this
+        // itself even though only one level is actually usable yet.
+        let funcs = parse("int f(int i, int j) { int m[1]; return m[i][j]; }").unwrap();
+        assert_eq!(
+            funcs[0].body[1],
+            Stmt::Return(
+                Some(Expr::Index(
+                    Box::new(Expr::Index(
+                        Box::new(Expr::Ident("m".to_string(), 1)),
+                        Box::new(Expr::Ident("i".to_string(), 1)),
+                        1,
+                    )),
+                    Box::new(Expr::Ident("j".to_string(), 1)),
+                    1,
+                )),
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn an_array_length_must_be_a_literal_not_an_expression() {
+        let err = parse("int f() { int arr[2 + 3]; return 0; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(1, _)));
+    }
+
+    #[test]
+    fn assigning_to_something_that_isnt_an_lvalue_is_a_parse_error() {
+        let err = parse("int f() { 5 = 3; return 0; }").unwrap_err();
         assert!(matches!(err, CcError::Parse(1, _)));
     }
 }

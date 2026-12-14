@@ -4,9 +4,10 @@
 // ============================================================================
 
 //! Compiles gindema-cc's AST into `gindema-vm` bytecode via
-//! `gindema_vm::ProgramBuilder`. [`compile_function`] handles exactly one,
-//! self-contained function -- see "Not yet supported" below for what that
-//! excludes.
+//! `gindema_vm::ProgramBuilder`. [`compile_program`] is the real entry
+//! point (multiple functions, able to call each other);
+//! [`compile_function`] is a thin single-function wrapper around it -- see
+//! "Not yet supported" below for what the whole file still excludes.
 //!
 //! # The three design problems this resolves (plus one found while writing it)
 //!
@@ -41,18 +42,22 @@
 //!    by `relational_ops_match_real_semantics_including_wraparound`
 //!    below, across `0`, `u64::MAX`, and values differing only in the
 //!    top bit -- not assumed from the trick's general validity alone.
-//! 3. **Multi-function slot allocation.** Not resolved here --
-//!    `compile_function` only ever compiles one function, so this
-//!    doesn't come up yet. See "Not yet supported".
+//! 3. **Multi-function slot allocation.** Resolved in [`compile_program`]
+//!    (see its own doc comment for the full design): every function gets
+//!    its own non-overlapping range of locals, discovered by compiling
+//!    each one's whole body in full before moving to the next (so the
+//!    exact count it needed is already known) rather than a separate
+//!    counting pass. The real restriction this leads to -- a function can
+//!    only call one defined *earlier* in the same source, since
+//!    gindema-cc has no forward-declaration syntax to make a later one's
+//!    signature knowable yet -- is also explained there.
 //!
 //! # Not yet supported
 //!
-//! - **More than one function, or a function calling another.**
-//!   `Expr::Call` is a compile error. This is exactly the open design
-//!   problem #3 above (`gindema-vm`'s flat, frame-less locals mean
-//!   compiling several functions into one program needs each to get its
-//!   own non-overlapping slot range, bump-allocated in compile order) --
-//!   deliberately deferred rather than designed in a rush.
+//! - **Recursion, including a function calling itself.** Matches
+//!   `gindema-vm`'s own flat, frame-less locals (see `docs/gindema-vm.md`)
+//!   -- not a restriction this file adds on top, but one inherited
+//!   directly from what's underneath it.
 //! - **Block-scoped shadowing.** Every local in a function shares one
 //!   flat name table for the whole function (matching `gindema-vm`'s own
 //!   flat locals); redeclaring a name inside a nested block shadows it
@@ -69,7 +74,7 @@ use std::collections::HashMap;
 
 use gindema_vm::{LabelId, Program, ProgramBuilder, Value};
 
-use crate::ast::{BinOp, Expr, Function, Stmt, UnOp};
+use crate::ast::{BinOp, Expr, Function, Lvalue, Stmt, UnOp};
 use crate::error::CcError;
 use crate::types::CType;
 
@@ -86,72 +91,246 @@ use crate::types::CType;
 /// by `Codegen::alloc_slot` erroring instead, not by this constant.
 const MAX_LOCALS: u8 = u8::MAX;
 
-/// Compiles `source` from scratch (tokenize, parse, codegen), requiring
-/// it to contain exactly one function -- see the module doc comment's
-/// "Not yet supported" for why more than one is a compile error for now.
+/// Compiles `source` from scratch (tokenize, parse, codegen) via
+/// [`compile_program`] -- see that function's doc comment for what
+/// "the first function is the entry point, and a function may only call
+/// one defined earlier in the file" means for multi-function source.
 pub fn compile(source: &str) -> Result<Program, CcError> {
     let functions = crate::parser::parse(source)?;
-    match functions.as_slice() {
-        [f] => compile_function(f),
-        [] => Err(CcError::Parse(1, "no function to compile".to_string())),
-        _ => Err(CcError::Parse(
-            functions[1].line,
-            "compiling more than one function at once is not yet supported".to_string(),
-        )),
-    }
+    compile_program(&functions)
 }
 
 /// Compiles one, self-contained [`Function`] into a runnable
-/// [`gindema_vm::Program`]. The function's parameters occupy locals
-/// `0..params.len()`, in declared order -- the same convention
-/// `gindema_vm::Vm::run_with_args` uses to fill them from an argument
-/// list, so the result is callable directly through that API with no
-/// translation needed.
+/// [`gindema_vm::Program`], calling nothing else. A thin wrapper around
+/// [`compile_program`] with a single-element slice -- identical result,
+/// just without a multi-function call table to thread through.
 pub fn compile_function(f: &Function) -> Result<Program, CcError> {
-    let mut cg = Codegen {
-        builder: ProgramBuilder::new(MAX_LOCALS),
-        locals: HashMap::new(),
-        next_slot: 0,
-        return_ty: f.return_ty,
-        loop_labels: Vec::new(),
-        mask32: None,
-        sign_bit32: None,
-        sign_bit64: None,
-    };
-    for p in &f.params {
-        let slot = cg.declare_local(&p.name, p.ty, f.line)?;
-        // Canonicalize an incoming argument in case whatever filled this
-        // slot (a test harness today; a future caller once function
-        // calls exist) didn't already give it a properly truncated
-        // value -- every other invariant in this file assumes a local of
-        // a 32-bit type always already holds its canonical
-        // truncated/sign-extended form.
-        if p.ty.is_32_bit() {
-            cg.builder.load_local(slot);
-            cg.emit_truncate(p.ty)?;
-            cg.builder.store_local(slot);
-        }
-    }
-    cg.compile_block(&f.body)?;
-    // Falling off the end of the function body: a `void` function
-    // implicitly returns here; any other return type reaching this point
-    // without an explicit `return` is a real bug in the source, same as
-    // real C falling off the end of a non-`void` function -- undefined
-    // behavior there, and not something this codegen checks for either
-    // (that's type-checking's job, not implemented as its own pass; see
-    // the module doc comment).
-    cg.builder.halt();
-    cg.builder
-        .build()
-        .map_err(|e| CcError::Parse(f.line, format!("codegen/build error: {e}")))
+    compile_program(std::slice::from_ref(f))
 }
 
-struct Codegen {
-    builder: ProgramBuilder,
+/// Compiles every function in `functions` into ONE [`gindema_vm::Program`]
+/// that can call between them -- this is where design problem #3 from the
+/// module doc comment (multi-function slot allocation) actually gets
+/// resolved.
+///
+/// `functions`'s **last** function is the program's entry point: the one
+/// actually invoked by `gindema_vm::Vm::run`/`run_with_args`, with its own
+/// parameters occupying locals `0..params.len()` exactly like a single
+/// compiled function's already did (the same convention `run_with_args`
+/// expects), regardless of where its body ends up getting compiled.
+/// Every other function is a helper, reachable only by being called,
+/// directly or transitively, from the entry function. A natural source
+/// file therefore reads the ordinary way round -- helpers defined first,
+/// the function meant to run (`main`-shaped) last -- not backwards.
+///
+/// **A function may only call a helper already defined *earlier* in
+/// `functions`** -- not itself, not one defined later, and the entry
+/// function can't be called at all (nothing calls *it*; it's the one
+/// thing nothing else needs to reach). Two things fall out of that
+/// restriction, and both are deliberate, not incidental: no recursion,
+/// direct or mutual (matching `gindema-vm`'s own flat, frame-less
+/// locals -- a function calling itself, or two functions calling each
+/// other, is excluded by construction, not by a separate check); and the
+/// entry function -- always compiled *last* here -- can therefore call
+/// *any* helper, since every one of them is unconditionally "earlier"
+/// than it. The restriction itself isn't arbitrary either: gindema-cc has
+/// no forward-declaration syntax at all (no prototypes, no headers), so a
+/// later function's signature genuinely isn't knowable yet at the point
+/// an earlier one would need to call it -- the same reason real,
+/// pre-standard C required "declare before use" absent a prototype.
+///
+/// **Why each function gets its own, non-overlapping slot range, found by
+/// compiling in order rather than pre-counting:** every function's
+/// parameters and declared locals and temps need their own fixed local
+/// slots, and (`gindema-vm` having no per-call stack frames) two
+/// functions' ranges must never overlap or one's writes would corrupt the
+/// other's. The exact count a function needs isn't known until its whole
+/// body has been walked (a declaration deep in an `if` branch, a `%`/`>>`
+/// on a signed type needing hidden temps). Rather than a separate counting
+/// pass just to learn that number up front, this compiles each function's
+/// body in full before moving to the next, letting one running `next_slot`
+/// counter carry forward from wherever the previous function's real
+/// compilation left it. The one exception: the entry function's own
+/// parameter slots are reserved as `0..params.len()` up front, before
+/// anything else is allocated, specifically *because* they have to sit
+/// there no matter what compile order turns out to be convenient --
+/// its other locals (declared inside its own body) still come from
+/// wherever the general counter is by the time its body is compiled, not
+/// necessarily right after its own parameters.
+pub fn compile_program(functions: &[Function]) -> Result<Program, CcError> {
+    if functions.is_empty() {
+        return Err(CcError::Parse(1, "no function to compile".to_string()));
+    }
+    let entry_idx = functions.len() - 1;
+
+    for (i, f) in functions.iter().enumerate() {
+        if functions[..i].iter().any(|other| other.name == f.name) {
+            return Err(CcError::Parse(
+                f.line,
+                format!("duplicate function name '{}'", f.name),
+            ));
+        }
+    }
+
+    let mut builder = ProgramBuilder::new(MAX_LOCALS);
+    let labels: Vec<LabelId> = functions.iter().map(|_| builder.new_label()).collect();
+    // Every function's compiled body sits back-to-back afterward in this
+    // one instruction stream; without this preamble, execution starting
+    // at bit offset 0 would just fall straight into the first function
+    // placed there and then straight on into the *next* function's body
+    // once that one fell off its own end, rather than stopping at the
+    // real entry function (which isn't first in the stream here -- it's
+    // compiled last, see the doc comment above).
+    builder.jump(labels[entry_idx]);
+
+    let entry = &functions[entry_idx];
+    let mut next_slot: u8 = 0;
+    let mut entry_param_slots = Vec::with_capacity(entry.params.len());
+    for _ in &entry.params {
+        entry_param_slots.push(next_slot);
+        next_slot = next_slot.checked_add(1).ok_or_else(|| {
+            CcError::Parse(
+                entry.line,
+                "too many parameters on the entry function (over 255)".to_string(),
+            )
+        })?;
+    }
+
+    let mut functions_info: HashMap<String, FunctionInfo> = HashMap::new();
+    let mut next_heap_slot: u32 = 0;
+    for (i, f) in functions.iter().enumerate() {
+        let is_entry = i == entry_idx;
+        builder.place_label(labels[i]);
+
+        let mut locals = HashMap::new();
+        let param_slots = if is_entry {
+            entry_param_slots.clone()
+        } else {
+            let mut slots = Vec::with_capacity(f.params.len());
+            for _ in &f.params {
+                let slot = next_slot;
+                next_slot = next_slot.checked_add(1).ok_or_else(|| {
+                    CcError::Parse(
+                        f.line,
+                        "too many functions/parameters: over 255 local slots needed across the whole compiled unit".to_string(),
+                    )
+                })?;
+                slots.push(slot);
+            }
+            slots
+        };
+        for (p, &slot) in f.params.iter().zip(param_slots.iter()) {
+            locals.insert(p.name.clone(), (slot, p.ty));
+        }
+
+        let mut cg = Codegen {
+            builder: &mut builder,
+            locals,
+            next_slot,
+            arrays: HashMap::new(),
+            next_heap_slot,
+            return_ty: f.return_ty,
+            loop_labels: Vec::new(),
+            mask32: None,
+            sign_bit32: None,
+            sign_bit64: None,
+            is_entry,
+            functions: &functions_info,
+        };
+        for (p, &slot) in f.params.iter().zip(param_slots.iter()) {
+            // Canonicalize an incoming argument in case whatever filled
+            // this slot (a test harness directly calling the entry
+            // function; a caller's own compiled argument-passing code for
+            // every other function) didn't already give it a properly
+            // truncated value -- every other invariant in this file
+            // assumes a local of a 32-bit type always already holds its
+            // canonical truncated/sign-extended form.
+            if p.ty.is_32_bit() {
+                cg.builder.load_local(slot);
+                cg.emit_truncate(p.ty)?;
+                cg.builder.store_local(slot);
+            }
+        }
+        cg.compile_block(&f.body)?;
+        // Falling off the end of the function body: a `void` function
+        // implicitly returns here; any other return type reaching this
+        // point without an explicit `return` is a real bug in the
+        // source, same as real C falling off the end of a non-`void`
+        // function -- undefined behavior there, and not something this
+        // codegen checks for either (that's type-checking's job, not
+        // implemented as its own pass; see the module doc comment). The
+        // entry function halts the whole program; every other function
+        // returns to whoever called it.
+        cg.emit_return();
+        next_slot = cg.next_slot;
+        next_heap_slot = cg.next_heap_slot;
+
+        // Only recorded now, after this function's own body is fully
+        // compiled -- deliberately, not just incidentally: this is what
+        // makes a function calling itself (direct recursion) fail to
+        // resolve as cleanly as calling a function defined later would,
+        // with no separate check needed for that case.
+        functions_info.insert(
+            f.name.clone(),
+            FunctionInfo {
+                label: labels[i],
+                param_slots,
+                param_types: f.params.iter().map(|p| p.ty).collect(),
+                return_ty: f.return_ty,
+            },
+        );
+    }
+
+    // The total heap every declared array across every function ended up
+    // using -- `0` (the default already) if none declared any.
+    builder.with_heap(next_heap_slot);
+    builder
+        .build()
+        .map_err(|e| CcError::Parse(entry.line, format!("codegen/build error: {e}")))
+}
+
+/// One function's signature, as far as [`Codegen::compile_call_common`]
+/// needs it to compile a call to it: where its body starts, which fixed
+/// locals its parameters live in (and their types, to coerce each
+/// argument correctly), and what it returns.
+#[derive(Debug, Clone)]
+struct FunctionInfo {
+    label: LabelId,
+    param_slots: Vec<u8>,
+    param_types: Vec<CType>,
+    return_ty: CType,
+}
+
+/// One declared array's layout: a fixed region of `gindema-vm`'s global
+/// heap holding its elements, and the local slot (holding that region's
+/// base address, as a plain `Int`) the array's *name* actually resolves
+/// to -- the same way a real C array decays to the address of its first
+/// element wherever it's used. See [`Codegen::compile_array_decl`].
+#[derive(Debug, Clone, Copy)]
+struct ArrayInfo {
+    base_addr_slot: u8,
+    elem_ty: CType,
+    len: u32,
+}
+
+struct Codegen<'a> {
+    builder: &'a mut ProgramBuilder,
     /// name -> (slot, declared type). See the module doc comment's
     /// "Not yet supported" note on block-scoped shadowing.
     locals: HashMap<String, (u8, CType)>,
     next_slot: u8,
+    /// name -> layout, for every array declared so far in this function.
+    /// A separate table from `locals`: an array's name is never itself a
+    /// plain scalar local (its *base address* is, at `base_addr_slot`,
+    /// but the name alone is meaningless without an index -- see
+    /// `docs/gindema-cc.md`).
+    arrays: HashMap<String, ArrayInfo>,
+    /// The next unused address in `gindema-vm`'s global heap -- a single
+    /// counter threaded across every function in the compiled unit the
+    /// same way `next_slot` is for locals (see [`compile_program`]'s doc
+    /// comment), since the heap, unlike locals, was never per-function to
+    /// begin with: it's one flat region shared by the whole program.
+    next_heap_slot: u32,
     return_ty: CType,
     /// (continue_target, break_target) for each loop currently being
     /// compiled, innermost last.
@@ -163,14 +342,99 @@ struct Codegen {
     mask32: Option<u16>,
     sign_bit32: Option<u16>,
     sign_bit64: Option<u16>,
+    /// Whether this is the program's entry function (halts on `return`)
+    /// or a callee (returns to its caller on `return`) -- see
+    /// [`compile_program`]'s doc comment.
+    is_entry: bool,
+    /// Every function in the same compiled unit defined *before* this one
+    /// (including this one itself, harmlessly), by name -- always has at
+    /// least this function's own entry, even when [`compile_function`]
+    /// compiles just the one standalone function with nothing else to
+    /// call. A name not in here, including on a genuinely standalone
+    /// function, is a clean "call to undeclared function" compile error
+    /// in [`Codegen::compile_call_common`], not a panic.
+    functions: &'a HashMap<String, FunctionInfo>,
 }
 
-impl Codegen {
+impl<'a> Codegen<'a> {
     fn lookup(&self, name: &str, line: usize) -> Result<(u8, CType), CcError> {
         self.locals
             .get(name)
             .copied()
             .ok_or_else(|| CcError::Parse(line, format!("undeclared variable '{name}'")))
+    }
+
+    /// The value of `index`, if it's a compile-time constant this file
+    /// bothers to recognize: a bare integer literal (`arr[3]`), or a
+    /// literal negated by a single leading `-` (`arr[-1]`) -- real C
+    /// constant-folds arbitrary constant expressions here (`arr[2 + 3]`),
+    /// but the parser only accepts a literal in the first place for an
+    /// array's own declared length (see `parser.rs`), so there's no
+    /// larger constant-expression shape to recognize here either; this
+    /// is just enough to let the common negative-literal mistake still
+    /// be caught, without pretending `check_literal_index_bounds` folds
+    /// anything more general than that.
+    fn literal_index_value(index: &Expr) -> Option<i64> {
+        match index {
+            Expr::IntLit(i, _) => Some(*i),
+            Expr::Unary(UnOp::Neg, inner, _) => match inner.as_ref() {
+                Expr::IntLit(i, _) => Some(-*i),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Catches an out-of-range index at compile time, in the one case
+    /// that's actually knowable then: `index` is a constant
+    /// [`Codegen::literal_index_value`] recognizes. Anything else (a
+    /// variable, a more general expression) stays entirely unchecked at
+    /// runtime -- see [`ArrayInfo`]'s own doc comment on why that's a
+    /// deliberate match to real C's own lack of general bounds checking,
+    /// not an attempt at one that only half works.
+    fn check_literal_index_bounds(index: &Expr, len: u32) -> Result<(), CcError> {
+        if let Some(i) = Self::literal_index_value(index) {
+            if i < 0 || i >= i64::from(len) {
+                return Err(CcError::Parse(
+                    index.line(),
+                    format!("array index {i} is out of bounds for a length-{len} array"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves `base` to a declared array's layout. Codegen's one-level
+    /// restriction on [`Expr::Index`]/[`Lvalue::Index`] lives here: `base`
+    /// must be a bare identifier naming a declared array, not a
+    /// further-nested index expression (`matrix[i][j]`'s outer index has
+    /// `matrix[i]`, an `Expr::Index`, as *its* base -- that's the shape
+    /// this rejects) or anything else. See the module doc comment and
+    /// `docs/gindema-cc.md`.
+    fn resolve_array(&self, base: &Expr) -> Result<ArrayInfo, CcError> {
+        match base {
+            Expr::Ident(name, line) => {
+                self.arrays.get(name).copied().ok_or_else(|| {
+                    CcError::Parse(*line, format!("'{name}' is not a declared array"))
+                })
+            }
+            other => Err(CcError::Parse(
+                other.line(),
+                "multi-dimensional array indexing is not yet supported by codegen".to_string(),
+            )),
+        }
+    }
+
+    /// Halts the whole program if this is the entry function, or returns
+    /// to the caller otherwise -- see [`compile_program`]'s doc comment.
+    /// Used by every `return` (explicit or the fall-off-the-end
+    /// fallback).
+    fn emit_return(&mut self) {
+        if self.is_entry {
+            self.builder.halt();
+        } else {
+            self.builder.ret();
+        }
     }
 
     fn alloc_slot(&mut self, line: usize) -> Result<u8, CcError> {
@@ -189,6 +453,55 @@ impl Codegen {
         let slot = self.alloc_slot(line)?;
         self.locals.insert(name.to_string(), (slot, ty));
         Ok(slot)
+    }
+
+    /// `elem_ty name[len];`. Reserves `len` consecutive addresses in
+    /// `gindema-vm`'s global heap for the array's elements -- already
+    /// zero-filled, the heap's own default for every address, so there's
+    /// no explicit initialization loop to emit here, only to declare the
+    /// region exists -- plus one ordinary local slot holding that
+    /// region's base address. `name` itself always resolves to that
+    /// address from here on (see [`ArrayInfo`]'s own doc comment and
+    /// [`Codegen::resolve_array`]), the same way a real C array decays to
+    /// the address of its first element wherever it's used, not to any
+    /// element's value directly.
+    ///
+    /// No bounds checking against `len` happens anywhere in this file --
+    /// `Expr::Index`/`Lvalue::Index`'s only runtime check is
+    /// `gindema-vm`'s own global-heap-range one (`0..heap_size`, covering
+    /// every array in the whole compiled unit at once, not each one's own
+    /// declared length). An index past one array's own end can silently
+    /// read or write into a *different* array's region instead of
+    /// erroring, exactly like a real C buffer overrun into adjacent
+    /// memory -- matching real C's own lack of bounds checking here, not
+    /// a gap specific to this compiler.
+    fn compile_array_decl(
+        &mut self,
+        elem_ty: CType,
+        name: &str,
+        len: u32,
+        line: usize,
+    ) -> Result<(), CcError> {
+        let base = self.next_heap_slot;
+        self.next_heap_slot = self.next_heap_slot.checked_add(len).ok_or_else(|| {
+            CcError::Parse(
+                line,
+                format!("array '{name}' overflows the heap's address space"),
+            )
+        })?;
+        let addr_slot = self.alloc_slot(line)?;
+        let base_const = self.const_index(Value::Int(i64::from(base)), line)?;
+        self.builder.load_const(base_const);
+        self.builder.store_local(addr_slot);
+        self.arrays.insert(
+            name.to_string(),
+            ArrayInfo {
+                base_addr_slot: addr_slot,
+                elem_ty,
+                len,
+            },
+        );
+        Ok(())
     }
 
     fn const_index(&mut self, v: Value, line: usize) -> Result<u16, CcError> {
@@ -294,6 +607,23 @@ impl Codegen {
 
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), CcError> {
         match stmt {
+            // A call to a `void` function is the one expression shape
+            // that doesn't leave a value on the stack at all (there's
+            // nothing meaningful to leave), so it's special-cased here
+            // rather than going through the general compile_expr+pop
+            // path below, which assumes every expression leaves exactly
+            // one value. compile_expr's own Expr::Call arm is what
+            // rejects using a void call's "result" anywhere a value is
+            // actually expected.
+            Stmt::Expr(Expr::Call(name, args, line))
+                if self
+                    .functions
+                    .get(name)
+                    .is_some_and(|i| i.return_ty == CType::Void) =>
+            {
+                self.compile_call_common(name, args, *line)?;
+                Ok(())
+            }
             Stmt::Expr(e) => {
                 self.compile_expr(e)?;
                 self.builder.pop(); // the statement's value is always discarded
@@ -323,6 +653,12 @@ impl Codegen {
                 self.builder.store_local(slot);
                 Ok(())
             }
+            Stmt::ArrayDecl {
+                elem_ty,
+                name,
+                len,
+                line,
+            } => self.compile_array_decl(*elem_ty, name, *len, *line),
             Stmt::If {
                 cond,
                 then_branch,
@@ -403,11 +739,11 @@ impl Codegen {
                 )),
                 (Some(e), ty) => {
                     self.compile_expr_as(e, ty)?;
-                    self.builder.halt();
+                    self.emit_return();
                     Ok(())
                 }
                 (None, CType::Void) => {
-                    self.builder.halt();
+                    self.emit_return();
                     Ok(())
                 }
                 (None, _) => Err(CcError::Parse(
@@ -447,7 +783,11 @@ impl Codegen {
             Expr::IntLit(..) => Ok(None),
             Expr::BoolLit(..) => Ok(Some(CType::Bool)),
             Expr::Ident(name, line) => Ok(Some(self.lookup(name, *line)?.1)),
-            Expr::Assign(name, _, line) => Ok(Some(self.lookup(name, *line)?.1)),
+            Expr::Index(base, _, _) => Ok(Some(self.resolve_array(base)?.elem_ty)),
+            Expr::Assign(Lvalue::Ident(name), _, line) => Ok(Some(self.lookup(name, *line)?.1)),
+            Expr::Assign(Lvalue::Index(base, _), _, _) => {
+                Ok(Some(self.resolve_array(base)?.elem_ty))
+            }
             Expr::Unary(UnOp::Not, _, _) => Ok(Some(CType::Bool)),
             Expr::Unary(UnOp::Neg | UnOp::BitNot, inner, _) => self.infer_type(inner),
             Expr::Binary(
@@ -462,9 +802,13 @@ impl Codegen {
                 ..,
             ) => Ok(Some(CType::Bool)),
             Expr::Binary(_, l, r, _) => Ok(self.infer_type(l)?.or(self.infer_type(r)?)),
-            Expr::Call(_, _, line) => Err(CcError::Parse(
-                *line,
-                "function calls are not yet supported by codegen".to_string(),
+            Expr::Call(name, _, line) => Ok(Some(
+                self.functions
+                    .get(name)
+                    .ok_or_else(|| {
+                        CcError::Parse(*line, format!("call to undeclared function '{name}'"))
+                    })?
+                    .return_ty,
             )),
         }
     }
@@ -496,7 +840,16 @@ impl Codegen {
             }
             Expr::Unary(op, inner, line) => self.compile_unary(*op, inner, *line),
             Expr::Binary(op, l, r, line) => self.compile_binary(*op, l, r, *line),
-            Expr::Assign(name, value, line) => {
+            Expr::Index(base, index, _) => {
+                let info = self.resolve_array(base)?;
+                Self::check_literal_index_bounds(index, info.len)?;
+                self.builder.load_local(info.base_addr_slot);
+                self.compile_expr(index)?;
+                self.builder.add_wrap();
+                self.builder.load_heap();
+                Ok(())
+            }
+            Expr::Assign(Lvalue::Ident(name), value, line) => {
                 let (slot, ty) = self.lookup(name, *line)?;
                 self.compile_expr_as(value, ty)?;
                 // An assignment is itself an expression in C (`x = 5`
@@ -506,11 +859,86 @@ impl Codegen {
                 self.builder.store_local(slot);
                 Ok(())
             }
-            Expr::Call(_, _, line) => Err(CcError::Parse(
-                *line,
-                "function calls are not yet supported by codegen".to_string(),
-            )),
+            Expr::Assign(Lvalue::Index(base, index), value, line) => {
+                let _ = line;
+                let info = self.resolve_array(base)?;
+                Self::check_literal_index_bounds(index, info.len)?;
+                self.compile_expr_as(value, info.elem_ty)?;
+                // Same duplicate-before-consuming trick as the Ident case
+                // above, but StoreHeap consumes *two* values (the address,
+                // then the value under it) rather than one -- the
+                // duplicated copy has to sit below both the value being
+                // stored and the (possibly multi-instruction) address
+                // computation, not just below a single store_local.
+                self.builder.dup();
+                self.builder.load_local(info.base_addr_slot);
+                self.compile_expr(index)?;
+                self.builder.add_wrap();
+                self.builder.store_heap();
+                Ok(())
+            }
+            Expr::Call(name, args, line) => {
+                let ret_ty = self.compile_call_common(name, args, *line)?;
+                if ret_ty == CType::Void {
+                    // There is no value here for this expression to leave
+                    // on the stack -- the same real-C rule that makes
+                    // `x = some_void_function();` a compile error, not a
+                    // runtime placeholder. (A void call used as a bare
+                    // statement, where no value is needed, is handled
+                    // separately in `compile_stmt` before this is ever
+                    // reached.)
+                    return Err(CcError::Parse(
+                        *line,
+                        format!(
+                            "cannot use the result of calling void function '{name}' as a value"
+                        ),
+                    ));
+                }
+                Ok(())
+            }
         }
+    }
+
+    /// Compiles a call to `name` with `args`: evaluates each argument and
+    /// stores it into the callee's own fixed parameter slot (there are no
+    /// per-call stack frames in `gindema-vm`, so a callee's parameters are
+    /// just more fixed locals the caller writes into directly, not
+    /// pushed as part of a frame), then emits the `Call` itself. Returns
+    /// the callee's return type so the two callers above can each decide
+    /// what to do about the value (if any) the callee's own `return`
+    /// leaves on the stack by the time this returns -- a non-void
+    /// callee's `Return` always leaves exactly one, ready for whatever
+    /// compiled right after the `Call` to use, the same as any other
+    /// value-producing expression here.
+    fn compile_call_common(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        line: usize,
+    ) -> Result<CType, CcError> {
+        let info =
+            self.functions.get(name).cloned().ok_or_else(|| {
+                CcError::Parse(line, format!("call to undeclared function '{name}'"))
+            })?;
+        if args.len() != info.param_slots.len() {
+            return Err(CcError::Parse(
+                line,
+                format!(
+                    "'{name}' expects {} argument(s), got {}",
+                    info.param_slots.len(),
+                    args.len()
+                ),
+            ));
+        }
+        for (arg, (&slot, &ty)) in args
+            .iter()
+            .zip(info.param_slots.iter().zip(info.param_types.iter()))
+        {
+            self.compile_expr_as(arg, ty)?;
+            self.builder.store_local(slot);
+        }
+        self.builder.call(info.label);
+        Ok(info.return_ty)
     }
 
     /// Compiles `expr`, then truncates its result to `expected` --
@@ -1150,25 +1578,35 @@ mod tests {
         assert_eq!(run(src, &[Value::Int(-5)]).unwrap(), Some(Value::Int(1)));
     }
 
-    /// A fresh `Codegen` with nothing declared yet -- every case in
+    /// A fresh `Codegen` with nothing declared yet, borrowing a
+    /// `ProgramBuilder` and an empty function table from the caller's own
+    /// local variables (both must outlive the `Codegen`, now that it
+    /// borrows rather than owns its builder -- a plain function can't
+    /// return a value borrowing from its own locals). Every case in
     /// `truncate_sign_extends_int_and_zero_extends_uint` below needs its
-    /// own, rather than sharing one across several `builder.build()`
-    /// calls: `build()` takes the builder's instruction/constant state
-    /// via `mem::take` (see its own doc comment), but a `Codegen`'s
-    /// memoized constant-pool indices (`mask32`, etc.) aren't reset by
-    /// that -- reusing one across builds would read back indices from an
-    /// already-emptied pool.
-    fn fresh_codegen(return_ty: CType) -> Codegen {
-        Codegen {
-            builder: ProgramBuilder::new(MAX_LOCALS),
-            locals: HashMap::new(),
-            next_slot: 0,
-            return_ty,
-            loop_labels: Vec::new(),
-            mask32: None,
-            sign_bit32: None,
-            sign_bit64: None,
-        }
+    /// own fresh pair, rather than sharing one across several
+    /// `builder.build()` calls: `build()` takes the builder's
+    /// instruction/constant state via `mem::take` (see its own doc
+    /// comment), but a `Codegen`'s memoized constant-pool indices
+    /// (`mask32`, etc.) aren't reset by that -- reusing one across builds
+    /// would read back indices from an already-emptied pool.
+    macro_rules! fresh_codegen {
+        ($builder:expr, $functions:expr, $return_ty:expr) => {
+            Codegen {
+                builder: &mut $builder,
+                locals: HashMap::new(),
+                next_slot: 0,
+                arrays: HashMap::new(),
+                next_heap_slot: 0,
+                return_ty: $return_ty,
+                loop_labels: Vec::new(),
+                mask32: None,
+                sign_bit32: None,
+                sign_bit64: None,
+                is_entry: true,
+                functions: &$functions,
+            }
+        };
     }
 
     #[test]
@@ -1189,24 +1627,28 @@ mod tests {
             // type truncates it.
             (0x1_0000_0001, 1, 1),
         ] {
-            let mut cg = fresh_codegen(CType::Long);
+            let mut builder = ProgramBuilder::new(MAX_LOCALS);
+            let functions: HashMap<String, FunctionInfo> = HashMap::new();
+            let mut cg = fresh_codegen!(builder, functions, CType::Long);
             let const_idx = cg.const_index(Value::Int(raw), 1).unwrap();
             cg.builder.load_const(const_idx);
             cg.emit_truncate(CType::Int).unwrap();
             cg.builder.halt();
-            let program = cg.builder.build().unwrap();
+            let program = builder.build().unwrap();
             assert_eq!(
                 Vm::new().run(&program).unwrap(),
                 Some(Value::Int(expected_int)),
                 "truncate({raw:#x}) as Int"
             );
 
-            let mut cg = fresh_codegen(CType::Long);
+            let mut builder = ProgramBuilder::new(MAX_LOCALS);
+            let functions: HashMap<String, FunctionInfo> = HashMap::new();
+            let mut cg = fresh_codegen!(builder, functions, CType::Long);
             let const_idx = cg.const_index(Value::Int(raw), 1).unwrap();
             cg.builder.load_const(const_idx);
             cg.emit_truncate(CType::UInt).unwrap();
             cg.builder.halt();
-            let program = cg.builder.build().unwrap();
+            let program = builder.build().unwrap();
             assert_eq!(
                 Vm::new().run(&program).unwrap(),
                 Some(Value::Int(expected_uint)),
@@ -1216,14 +1658,107 @@ mod tests {
     }
 
     #[test]
-    fn a_function_call_is_a_clean_compile_error_not_a_panic() {
+    fn calling_an_undeclared_function_is_a_clean_compile_error_not_a_panic() {
         let err = compile("int f() { return g(); }").unwrap_err();
         assert!(matches!(err, CcError::Parse(_, _)));
     }
 
     #[test]
-    fn compiling_two_functions_at_once_is_a_clean_compile_error() {
-        let err = compile("int f() { return 1; } int g() { return 2; }").unwrap_err();
+    fn two_functions_where_the_entry_calls_an_earlier_helper() {
+        // The entry function is always the LAST one in the source (see
+        // compile_program's doc comment) -- so the natural reading order
+        // is the helper first, then the function meant to actually run.
+        let src = "int add_one(int n) { return n + 1; }\n\
+                    int main(int x) { return add_one(x) + add_one(x); }";
+        assert_eq!(
+            run(src, &[Value::Int(10)]).unwrap(),
+            Some(Value::Int(22)) // (10+1) + (10+1)
+        );
+    }
+
+    #[test]
+    fn a_void_helper_is_callable_as_a_bare_statement_and_rejected_as_a_value() {
+        let src = "void bump(int ignored) { }\n\
+                    int main(int x) {\n\
+                    \tint total = x;\n\
+                    \tbump(total);\n\
+                    \treturn total;\n\
+                    }";
+        // `bump`'s own parameter is unused on purpose -- codegen doesn't
+        // need it to do anything for this test to prove a void call
+        // compiles and runs as a bare statement without corrupting the
+        // stack (the real risk: Return leaves nothing behind for a void
+        // callee, unlike every other expression here).
+        assert_eq!(run(src, &[Value::Int(5)]).unwrap(), Some(Value::Int(5)));
+
+        let bad_src = "void bump(int ignored) { }\n\
+                        int main(int x) {\n\
+                        \tint y = bump(x);\n\
+                        \treturn y;\n\
+                        }";
+        let err = compile(bad_src).unwrap_err();
+        assert!(matches!(err, CcError::Parse(_, _)));
+    }
+
+    #[test]
+    fn calling_a_function_before_its_own_compilation_has_finished_is_a_compile_error() {
+        // `helper` is functions[1] here -- the entry (last) -- and `main`
+        // is functions[0], compiled strictly before it; `main`'s call to
+        // `helper` therefore can't resolve to anything yet at the point
+        // it's compiled, the same as calling a function genuinely defined
+        // later would (and the same restriction that rules out
+        // recursion, direct or mutual -- see compile_program's own doc
+        // comment for why only "earlier" compiles cleanly at all).
+        let src = "int main() { return helper(); }\nint helper() { return 1; }";
+        let err = compile(src).unwrap_err();
+        assert!(matches!(err, CcError::Parse(_, _)));
+    }
+
+    #[test]
+    fn duplicate_function_names_are_a_compile_error() {
+        let src = "int f() { return 1; }\nint f() { return 2; }";
+        let err = compile(src).unwrap_err();
+        assert!(matches!(err, CcError::Parse(_, _)));
+    }
+
+    #[test]
+    fn multi_function_cross_check_against_a_hand_computed_reference() {
+        // A small call graph (entry -> helper_b -> helper_a), each
+        // function's own locals (and helper_a's/helper_b's own
+        // parameters) deliberately reusing short names like `x`/`n` to
+        // confirm each function's slot range is really its own and
+        // doesn't collide with any other's.
+        let src = "int helper_a(int n) {\n\
+                    \tint x = n * 2;\n\
+                    \treturn x + 1;\n\
+                    }\n\
+                    int helper_b(int n) {\n\
+                    \tint x = helper_a(n);\n\
+                    \treturn x * 3;\n\
+                    }\n\
+                    int main(int n) {\n\
+                    \tint x = helper_b(n) - 1;\n\
+                    \treturn x;\n\
+                    }";
+        for n in [0i64, 1, 5, -3, 100] {
+            let helper_a = |n: i64| n * 2 + 1;
+            let helper_b = |n: i64| helper_a(n) * 3;
+            let expected = helper_b(n) - 1;
+            assert_eq!(
+                run(src, &[Value::Int(n)]).unwrap(),
+                Some(Value::Int(expected)),
+                "main({n})"
+            );
+        }
+    }
+
+    #[test]
+    fn wrong_argument_count_is_a_compile_error() {
+        // `helper` defined (and fully compiled) first, so this is
+        // specifically testing the argument-count check itself, not
+        // incidentally testing the earlier/later restriction instead.
+        let src = "int helper(int a) { return a; }\nint main() { return helper(1, 2); }";
+        let err = compile(src).unwrap_err();
         assert!(matches!(err, CcError::Parse(_, _)));
     }
 
@@ -1292,5 +1827,95 @@ mod tests {
             .unwrap(),
             Some(Value::Int((u64::MAX >> 1) as i64))
         );
+    }
+
+    #[test]
+    fn declaring_filling_and_summing_an_array_works() {
+        let src = "int sum_squares(int n) {\n\
+                    \tint arr[10];\n\
+                    \tfor (int i = 0; i < n; i++) {\n\
+                    \t\tarr[i] = i * i;\n\
+                    \t}\n\
+                    \tint total = 0;\n\
+                    \tfor (int i = 0; i < n; i++) {\n\
+                    \t\ttotal += arr[i];\n\
+                    \t}\n\
+                    \treturn total;\n\
+                    }";
+        for n in [0i64, 1, 5, 10] {
+            let expected: i64 = (0..n).map(|i| i * i).sum();
+            assert_eq!(
+                run(src, &[Value::Int(n)]).unwrap(),
+                Some(Value::Int(expected)),
+                "sum_squares({n})"
+            );
+        }
+    }
+
+    #[test]
+    fn two_arrays_in_one_function_dont_collide() {
+        let src = "int f() {\n\
+                    \tint a[3];\n\
+                    \tint b[3];\n\
+                    \ta[0] = 1; a[1] = 2; a[2] = 3;\n\
+                    \tb[0] = 10; b[1] = 20; b[2] = 30;\n\
+                    \treturn a[0] + a[1] + a[2] + b[0] + b[1] + b[2];\n\
+                    }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(66)));
+    }
+
+    #[test]
+    fn an_array_in_a_helper_and_an_array_in_the_entry_dont_collide_either() {
+        // helper fills its own array and returns the sum; main has its
+        // own, same-shaped array and does the same -- if their heap
+        // regions overlapped, one would stomp the other's values.
+        let src = "int helper() {\n\
+                    \tint arr[4];\n\
+                    \tfor (int i = 0; i < 4; i++) { arr[i] = i + 100; }\n\
+                    \tint total = 0;\n\
+                    \tfor (int i = 0; i < 4; i++) { total += arr[i]; }\n\
+                    \treturn total;\n\
+                    }\n\
+                    int main() {\n\
+                    \tint arr[4];\n\
+                    \tfor (int i = 0; i < 4; i++) { arr[i] = i + 1; }\n\
+                    \tint mine = 0;\n\
+                    \tfor (int i = 0; i < 4; i++) { mine += arr[i]; }\n\
+                    \treturn mine + helper();\n\
+                    }";
+        // mine = 1+2+3+4 = 10; helper's = 100+101+102+103 = 406; total 416.
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(416)));
+    }
+
+    #[test]
+    fn a_literal_out_of_bounds_index_is_a_compile_error() {
+        let err = compile("int f() { int arr[3]; return arr[3]; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(_, _)));
+        let err = compile("int f() { int arr[3]; return arr[-1]; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(_, _)));
+    }
+
+    #[test]
+    fn a_non_literal_out_of_bounds_index_is_not_caught_at_compile_time() {
+        // Deliberately demonstrating the documented limitation: an
+        // out-of-range index that ISN'T a literal compiles fine (only
+        // gindema-vm's own whole-heap bounds check can catch it, if
+        // anything does at all), matching real C's own lack of general
+        // array bounds checking rather than silently being "safer" than
+        // the compiler actually promises.
+        let src = "int f(int i) { int arr[3]; arr[i] = 1; return arr[i]; }";
+        assert!(compile(src).is_ok());
+    }
+
+    #[test]
+    fn indexing_something_that_isnt_a_declared_array_is_a_compile_error() {
+        let err = compile("int f(int x) { return x[0]; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(_, _)));
+    }
+
+    #[test]
+    fn nested_indexing_is_a_clean_compile_error_not_a_panic() {
+        let err = compile("int f() { int m[4]; return m[0][0]; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(_, _)));
     }
 }

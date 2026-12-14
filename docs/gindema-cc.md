@@ -16,17 +16,29 @@ slice of real C, instead.
 (32-bit unsigned), `int64_t`/`long` (64-bit signed), `uint64_t` (64-bit
 unsigned), `bool`. All represented as `gindema_vm::Value::Int(i64)`
 underneath; width and signedness live entirely in the compiler's own type
-system (not written yet), not in `gindema-vm`. Control flow: `if`/`else`,
-`while`, `for`, `return`, `break`, `continue` -- standard C semantics.
-`static`/`inline`/`const` are accepted and silently ignored so real
-function signatures tokenize even before the rest of the pipeline exists.
+system, not in `gindema-vm`. Control flow: `if`/`else`, `while`, `for`,
+`return`, `break`, `continue` -- standard C semantics. `static`/`inline`/
+`const` are accepted and silently ignored so real function signatures
+tokenize even before the rest of the pipeline understands them.
+Single-dimension, fixed-length arrays of any scalar type (`int arr[10];`)
+exist too, backed by `gindema-vm`'s global heap -- the planned *second*
+increment after the scalar pipeline was proven end-to-end, since
+`dungeon_generator.c`'s whole point is grid arrays, now built and verified
+(see `codegen.rs`'s section below, and `parser.rs`'s for the syntax side).
+Functions can call each other too (see `codegen.rs`'s section on
+`compile_program`), with one real restriction: a function can only call
+one already fully compiled before it in the source (no forward calls, no
+recursion).
 
-**v1 explicitly excludes:** pointers, structs, arrays (the planned *second*
-increment, right after a scalar pipeline is proven end-to-end --
-`dungeon_generator.c`'s whole point is grid arrays, so this isn't an
-afterthought), and recursion (`gindema-vm`'s `Call`/`Return` has no
-per-call stack frames -- see `docs/gindema-vm.md` -- so this is a real
-constraint inherited from below, not a compiler choice).
+**v1 explicitly still excludes:** pointers and structs. An array also
+can't yet be passed as a function parameter or returned from one --
+exactly the pointer/array-decay machinery real C needs for that, which
+hasn't been built -- so for now an array is confined to the single
+function that declares it. Multi-dimensional array *syntax*
+(`matrix[i][j]`) parses, structurally, but codegen only resolves one level
+of indexing so far; see codegen.rs's section for the rest of what's not
+yet supported there (bounds checking, initializer lists, `++`/`--` on an
+element, a non-literal array length).
 
 **Pipeline status:** only the lexer exists. No AST, parser, type checker,
 or codegen yet.
@@ -165,13 +177,26 @@ rather than a silent assumption.
 
 Structural only -- no scope resolution, no slot numbers, no
 type-checking results. `Expr` (`IntLit`/`BoolLit`/`Ident`/`Unary`/
-`Binary`/`Assign`/`Call`, each carrying its 1-based source line via
-`Expr::line`) and `Stmt` (`Expr`/`VarDecl`/`If`/`While`/`For`/`Return`/
-`Break`/`Continue`, same line-carrying via `Stmt::line`), plus `Param` and
-`Function`. `BinOp` doesn't distinguish signed from unsigned forms of
-`/`/`%`/the relational operators -- the AST is built before any type
-checking happens, so that split is codegen's job once it exists (see the
+`Binary`/`Index`/`Assign`/`Call`, each carrying its 1-based source line via
+`Expr::line`) and `Stmt` (`Expr`/`VarDecl`/`ArrayDecl`/`If`/`While`/`For`/
+`Return`/`Break`/`Continue`, same line-carrying via `Stmt::line`), plus
+`Param`, `Function`, and `Lvalue`. `BinOp` doesn't distinguish signed from
+unsigned forms of `/`/`%`/the relational operators -- the AST is built
+before any type checking happens, so that split is codegen's job (see the
 Overview's design-problem notes above).
+
+**Arrays.** `CType` itself gained no "array of T" variant -- array-ness
+lives in which `Stmt`/`Lvalue` variant is used (`Stmt::ArrayDecl` instead
+of `Stmt::VarDecl`; `Lvalue::Index`/`Expr::Index` instead of
+`Lvalue::Ident`/`Expr::Ident`), keeping the type system exactly as small
+as it was before arrays existed. `Lvalue` itself is new too -- what
+`Expr::Assign`'s target is, now that it's not always a bare name:
+`Lvalue::Ident(String)` or `Lvalue::Index(Box<Expr>, Box<Expr>)`.
+`Expr::Index`'s own `base` is unrestricted in shape at this layer (so
+`matrix[i][j]` parses structurally as `Index(Index(matrix, i), j)`, a
+nested `Expr::Index`) -- it's `codegen.rs` that requires `base` to
+resolve to a plain, declared array with no further nesting, not a
+restriction this file imposes on itself.
 
 No `Stmt::Block` variant: everywhere a brace-delimited block can appear
 (a function body, an `if`/`while`/`for` body), it's just a plain
@@ -196,32 +221,62 @@ functions.
 because essentially no real C function compiles without them, not
 because they were asked for:
 - Prefix and postfix `++`/`--`, restricted to a bare identifier operand
-  (v1's lack of arrays/pointers means that's the only operand shape that
-  could exist anyway). Both desugar to the identical `name = name + 1`/
+  (not extended to an array element -- `arr[i]++` -- even now that arrays
+  exist). Both desugar to the identical `name = name + 1`/
   `name = name - 1` at parse time -- correct for using either as a bare
   statement or a `for` loop's step clause (the overwhelmingly common
   case, and the reason this was added at all: `for (int i = 0; i < n;
   i++)` has to parse), but loses postfix's real "returns the *old*
   value" semantics on the rarer `x = i++ + 1` shape.
 - Compound assignment (`+=` through `>>=`), desugared to
-  `name = name OP rhs`.
+  `lvalue = lvalue OP rhs`.
 
 No parser-level ambiguity between a declaration and an expression
 statement: `CType::parse` cleanly recognizes exactly the tokens that
 start a type (see `types.rs`), so `parse_decl_or_expr_stmt` tries a type
 parse on a cloned slice first and only commits to it on success,
-with no backtracking needed either way.
+with no backtracking needed either way. The same function is also where
+an array declaration (`ty name[len];`) branches off from an ordinary
+variable declaration, once a `[` follows the name -- `len` must be a
+plain integer literal (or a literal negated by one leading `-`), not a
+general constant expression (`arr[2 + 3]` doesn't parse), and there's no
+initializer-list syntax (`= { ... }`) for an array at all yet.
 
-**Verified (this sandbox):** 34/34 tests across lexer+types+parser;
-build/clippy/fmt clean for the crate and for a full workspace sweep.
-Covers: every v1 type name and `void`/`(void)` parameters, real operator
-precedence (including that relational binds looser than `+`/`-` and
-`&&`/`||` looser still), right-associative assignment and compound-assign
-desugaring, prefix and postfix `++`/`--` desugaring identically, a real
-`for` loop with a declared counter and a postfix-increment step (the
-motivating case), `if`/`else if`/`else` chains, a call with arguments, and
-a few parse-error shapes (missing semicolon, unclosed brace, a token that
-can't start an expression) each carrying a real line number.
+**Assignment targets, generalized for arrays.** `parse_assignment` no
+longer special-cases "an identifier immediately followed by `=`" as its
+own lookahead step -- now that an array element is a valid assignment
+target too, it parses the left side as an ordinary expression first
+(through the whole precedence chain, same as any operand), and only
+*afterward*, if `=` or a compound-assign token follows, converts whatever
+that expression turned out to be into an `Lvalue` via `expr_to_lvalue`.
+This is what lets `arr[i] = x` and `arr[i] += x` reuse the exact same
+code path `x = ...`/`x += ...` already used, rather than a
+parallel array-specific assignment parser: `expr_to_lvalue` accepts a
+bare identifier or an `Expr::Index`, and rejects anything else (`5 = x`,
+`(a + b) = x`, `f() = x`) as a clean parse error right there.
+
+**Indexing itself is parsed at postfix precedence**, same level as a
+function call or `++`/`--`, in a loop that keeps consuming `[...]` for as
+long as one follows -- this is what lets `matrix[i][j]` parse at all
+(each bracket wraps the previous result in another `Expr::Index`), even
+though codegen only resolves one level of it so far.
+
+**Verified (this sandbox):** 60/60 tests across lexer+types+parser (was
+34, +26 across the multi-function and arrays follow-ups); build/clippy/
+fmt clean for the crate and for a full workspace sweep. Covers: every v1
+type name and `void`/`(void)` parameters, real operator precedence
+(including that relational binds looser than `+`/`-` and `&&`/`||` looser
+still), right-associative assignment and compound-assign desugaring
+(now for both a bare name and an array element), prefix and postfix
+`++`/`--` desugaring identically, a real `for` loop with a declared
+counter and a postfix-increment step (the motivating case), `if`/
+`else if`/`else` chains, a call with arguments, an array declaration, 
+reading and writing an array element, compound-assignment to an array
+element, nested indexing parsing structurally (`matrix[i][j]`), an
+array length that isn't a literal as an error, an invalid assignment
+target as an error, and a few parse-error shapes (missing semicolon,
+unclosed brace, a token that can't start an expression) each carrying a
+real line number.
 
 ## codegen.rs
 
@@ -253,10 +308,37 @@ for the full detail on each; summarized:
   sign bit -- no dedicated sign-extend opcode exists either) and a
   1-constant AND for `UInt`. Parameters are also canonicalized this way
   at function entry, in case whatever filled them didn't already.
-- **Multi-function slot allocation**: *not* resolved -- `compile_function`
-  only ever compiles one, self-contained function. `Expr::Call` is a
-  clean compile error, and compiling more than one function at once
-  (`codegen::compile`'s entry point) is too.
+- **Multi-function slot allocation and `Expr::Call`**: resolved, in a
+  follow-up pass after the rest of this file. `compile_program` is the
+  real entry point now (`compile_function` is a one-line wrapper around
+  it for a single, standalone function); it compiles a whole slice of
+  `Function`s into one `Program` that can call between them. **The last
+  function in the slice is the entry point** (the one `Vm::run`/
+  `run_with_args` actually invokes), not the first -- a natural source
+  file reads the ordinary way round, helpers defined first and the
+  function meant to run last, the same way pre-prototype C needed
+  "declare before use". A function may only call a helper already fully
+  compiled *before* it -- which, since the entry is always compiled last,
+  means the entry can call any helper, while helpers can only call
+  earlier helpers. This single rule also rules out recursion for free (a
+  function calling itself, or two functions calling each other, can never
+  satisfy "already compiled before me") rather than needing its own
+  separate check. Each function's own slot range is discovered, not
+  pre-counted: one shared `next_slot` counter carries forward from
+  wherever the previous function's real compilation left it, so a later
+  function's range starts exactly where an earlier one's parameters,
+  locals, *and* hidden temporaries (from `%`/`>>` on a signed type) all
+  finished -- except the entry function's own parameters, which are
+  reserved as slots `0..params.len()` up front regardless of compile
+  order, since that's the one placement `run_with_args` actually depends
+  on. A call site compiles its arguments into the callee's fixed
+  parameter slots directly (no stack frame to push them onto), then
+  emits `Call`; the callee's `return` emits `Return` (not `Halt` --
+  only the entry function halts the whole program), leaving its value (if
+  any) on the shared stack for the call site to use. Calling a `void`
+  function as a bare statement is fine; using its "result" as a value is
+  a clean compile error (real C disallows this too), not a silently
+  wrong placeholder.
 
 `ProgramBuilder::new` needs its locals count up front, before any
 declaration or temp has been allocated; rather than a two-pass
@@ -266,12 +348,58 @@ harmless zero-initialized bytes, with the real 255-slot ceiling (from the
 original multi-function design notes) enforced by erroring in
 `Codegen::alloc_slot` instead.
 
+- **Arrays** (`Stmt::ArrayDecl`, `Expr::Index`, `Lvalue::Index`): backed
+  by `gindema-vm`'s global heap (`LoadHeap`/`StoreHeap`), the one
+  addressable, indexable storage this VM has. `compile_array_decl`
+  reserves `len` consecutive heap addresses for the array's elements
+  (already zero-filled, the heap's own default -- no initializer-list
+  syntax exists to override that yet) plus one ordinary local slot
+  holding that region's *base address*; the array's name always resolves
+  to that address from here on (`ArrayInfo`), the same way a real C array
+  decays to the address of its first element wherever it's used, not to
+  any element's value directly. Reading `arr[i]`: load the base address,
+  compile `i`, add, `LoadHeap`. Writing `arr[i] = v`: compile `v`,
+  duplicate it (the same "assignment is itself an expression" trick the
+  scalar case already used, just with the duplicate sitting below a
+  multi-instruction address computation instead of a single
+  `store_local`), load the base address, compile `i`, add, `StoreHeap`.
+  `Expr::Index`'s `base` is required to resolve to a plain, already-
+  declared array (`Codegen::resolve_array`) -- a further-nested `Index`
+  (`matrix[i][j]`'s outer index) is a clean "multi-dimensional array
+  indexing is not yet supported" error, not a silent misread, even though
+  the AST and parser both already represent and accept that shape
+  structurally.
+  - **Heap addresses are a single global resource, not per-function,
+    unlike locals**: one `next_heap_slot` counter is threaded across
+    every function's compilation the same way `next_slot` already is,
+    since the heap was never per-function to begin with -- it's one flat
+    region the whole program shares. `builder.with_heap(total)` is called
+    once, with the final total, right before `build()`.
+  - **No general bounds checking** -- `Expr::Index`/`Lvalue::Index`'s only
+    runtime check is `gindema-vm`'s own whole-heap-range one, which spans
+    every array in the compiled unit at once, not each one's own declared
+    length. An index past one array's own end can silently read or write
+    into a *different* array's region instead of erroring -- matching
+    real C's own lack of bounds checking here, not a gap specific to this
+    compiler. The one thing actually caught, at compile time: a literal
+    (or single-negated-literal, `arr[-1]`) index that's provably out of
+    that *one* array's own declared range (`Codegen::literal_index_value`/
+    `check_literal_index_bounds`) -- a non-literal out-of-range index
+    stays entirely unchecked, by design, not by oversight.
+  - **An array can't be passed to or returned from a function yet** --
+    there's no parameter or return type for "array of T" (that's real
+    C's pointer/array-decay machinery, and `CType` has no pointer variant
+    at all), so an array is confined to the single function that
+    declares it.
+
 **Also not yet supported, honestly, not silently:** block-scoped
 shadowing (one flat name table per function -- a nested redeclaration
 shadows for the rest of the function rather than being restored once the
-block ends) and mixed-type arithmetic promotion (a binary op's type is
+block ends); mixed-type arithmetic promotion (a binary op's type is
 whichever operand's type is known, with no modeling of C's real
-usual-arithmetic-conversion rules between two *different* known types).
+usual-arithmetic-conversion rules between two *different* known types);
+`++`/`--` on an array element; an array initializer list; a
+non-literal array length.
 
 **Verified (this sandbox):** 49/49 tests (lexer+types+parser+codegen
 combined: 34 + 15 new), covering simple arithmetic, `if`/`else` chains
@@ -299,4 +427,42 @@ across 6 inputs including `u32::MAX` -- all 19 cases, compiled with
 `gindema-vm`, produced identical output. This is the project's own
 stated verification standard (the same `clamp`/`pcg32_fill` rigor) met
 for the first time end-to-end, rather than only unit-level assertions
-against this crate's own expectations.
+against this crate's own expectations. **Repeated for the multi-function
+case** once `compile_program`/`Expr::Call` existed: a 3-function call
+graph (`main_fn` calling `helper_b` calling `helper_a`, each function
+reusing the names `n`/`x` for its own parameter/local on purpose, to
+exercise that their slot ranges really don't collide) across 7 inputs
+including values near `i32::MAX`/`i32::MIN` -- all 7 identical between
+gcc-compiled-native and gindema-cc-compiled-through-gindema-vm.
+
+**Verified (this sandbox), multi-function addition:** 54/54 tests total
+(up from 49 -- 5 new: an entry calling an earlier helper and getting the
+right value back, a `void` helper callable as a statement but rejected as
+a value, calling a function before its own compilation has finished as a
+clean error (covers both a genuinely later-defined function and direct
+recursion, which fails to resolve the same way), duplicate function names
+as a clean error, wrong argument count as a clean error, and the 3-function
+hand-computed cross-check above). Full workspace sweep clean.
+
+**Verified (this sandbox), arrays addition:** 67/67 tests total (up from
+54 -- 7 new: declaring, filling, and summing an array through a real
+`for` loop; two arrays in one function not colliding; an array in a
+helper and an array in the entry not colliding either (each filled with
+different values, both summed independently, to actually exercise the
+non-collision rather than just assert it); a literal out-of-bounds index
+as a compile error (covering both a too-large positive one and a negated
+negative one); a non-literal out-of-bounds index deliberately left
+uncaught, demonstrating the documented limitation rather than leaving it
+untested; indexing something that isn't a declared array as a clean
+compile error; and nested indexing as a clean compile error rather than a
+panic). Full workspace sweep clean.
+
+**Real cross-check against gcc 13.3.0, arrays addition:** `sum_squares`
+(declare an array, fill it with squares in one loop, sum it in a second)
+across 4 inputs, and a grid-shaped function -- `count_matching`, a
+`width`×`height` grid manually flattened into one 1D array (`grid[y *
+width + x]`, the exact technique this project's own `dungeon_generator.c`
+motivation needs under today's single-level-indexing limit), filled with
+`(x + y) % 7` and counted against a target value -- across 5 inputs
+including non-square grids. All 9 cases identical between gcc-compiled-
+native and gindema-cc-compiled-through-gindema-vm.

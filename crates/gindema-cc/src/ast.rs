@@ -4,17 +4,40 @@
 // ============================================================================
 
 //! gindema-cc's v1 AST. Structural only -- no scope resolution, no slot
-//! numbers, no type-checking results live here; those are codegen's job
-//! (not written yet). Every node carries the 1-based source line it
-//! started on, so a later stage can report an error against it without
-//! needing to re-derive it.
+//! numbers, no type-checking results live here; those are codegen's job.
+//! Every node carries the 1-based source line it started on, so a later
+//! stage can report an error against it without needing to re-derive it.
 //!
-//! No pointers, structs, or arrays, matching gindema-cc's v1 scope: an
-//! assignment target is always a bare identifier, and a declared
-//! variable's type is always one of [`crate::types::CType`]'s scalar
-//! kinds.
+//! Still no pointers or structs, matching gindema-cc's v1 scope -- but
+//! single-dimension arrays now exist (see [`Stmt::ArrayDecl`],
+//! [`Expr::Index`], [`Lvalue::Index`]). A declared variable's *scalar*
+//! type is always one of [`crate::types::CType`]'s kinds; an array's
+//! element type is too, but [`CType`] itself has no "array of T" variant
+//! -- array-ness lives in which [`Stmt`]/[`Lvalue`] variant is used, not
+//! in the type system, which stays exactly as small as it was before
+//! arrays existed. [`Expr::Index`] nests structurally
+//! (`matrix[i][j]` parses as `Index(Index(matrix, i), j)`), but codegen
+//! only resolves a single level for now -- see `docs/gindema-cc.md`.
 
 use crate::types::CType;
+
+/// An assignable location -- what can appear on the left of `=` (or a
+/// compound-assign, or be the operand of `++`/`--`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Lvalue {
+    /// A bare variable name -- a scalar, or an array's own base address
+    /// (not reassignable as a whole; only [`Lvalue::Index`] makes sense
+    /// for an array -- codegen's job to reject the former, not this
+    /// enum's).
+    Ident(String),
+    /// `base[index]`. `base` is itself an [`Expr`], not necessarily just
+    /// an identifier, so `matrix[i][j]`'s outer assignment target can be
+    /// built the same way reading it is -- see [`Expr::Index`]. Codegen
+    /// requires `base` to ultimately resolve to a declared array
+    /// variable with no further nesting (see the module doc comment);
+    /// this enum doesn't restrict the shape itself.
+    Index(Box<Expr>, Box<Expr>),
+}
 
 /// A unary operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,9 +111,14 @@ pub enum Expr {
     /// source order (both already evaluated left-to-right by the time
     /// codegen sees this -- the AST doesn't re-order them).
     Binary(BinOp, Box<Expr>, Box<Expr>, usize),
-    /// `name = value` -- always a bare identifier target (no pointers, no
-    /// struct fields, no array elements in v1).
-    Assign(String, Box<Expr>, usize),
+    /// `base[index]`, reading an array element. The parser builds this
+    /// for *any* postfix `[...]`, with no restriction on `base`'s shape
+    /// (so nested indexing parses structurally -- see the module doc
+    /// comment); codegen is what requires `base` to resolve to a plain,
+    /// declared array with no further nesting.
+    Index(Box<Expr>, Box<Expr>, usize),
+    /// `lvalue = value`.
+    Assign(Lvalue, Box<Expr>, usize),
     /// `name(args...)` -- a call to another function in the same
     /// compiled unit. No recursion (matches `gindema-vm`'s flat shared
     /// locals -- see `docs/gindema-vm.md`), enforced by codegen, not here.
@@ -107,6 +135,7 @@ impl Expr {
             | Self::Ident(_, line)
             | Self::Unary(_, _, line)
             | Self::Binary(_, _, _, line)
+            | Self::Index(_, _, line)
             | Self::Assign(_, _, line)
             | Self::Call(_, _, line) => *line,
         }
@@ -133,6 +162,23 @@ pub enum Stmt {
         name: String,
         /// The initializer, if any.
         init: Option<Expr>,
+        /// 1-based source line.
+        line: usize,
+    },
+    /// `elem_ty name[len];`. `len` is a fixed, compile-time size -- the
+    /// parser requires an integer literal there, not a general constant
+    /// expression (`arr[2 + 3]` isn't accepted, just `arr[5]`); this is a
+    /// deliberate v1 simplification; see `docs/gindema-cc.md`. No
+    /// initializer list (`= { ... }`) exists yet either -- a declared
+    /// array starts zero-filled, the same default `gindema-vm`'s own heap
+    /// already has.
+    ArrayDecl {
+        /// The array elements' type.
+        elem_ty: CType,
+        /// The array's name.
+        name: String,
+        /// The array's fixed length.
+        len: u32,
         /// 1-based source line.
         line: usize,
     },
@@ -194,6 +240,7 @@ impl Stmt {
         match self {
             Self::Expr(e) => e.line(),
             Self::VarDecl { line, .. }
+            | Self::ArrayDecl { line, .. }
             | Self::If { line, .. }
             | Self::While { line, .. }
             | Self::For { line, .. }
