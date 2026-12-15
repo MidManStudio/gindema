@@ -32,17 +32,18 @@ Functions can call each other too (see `codegen.rs`'s section on
 one already fully compiled before it in the source (no forward calls, no
 recursion).
 
-**v1 explicitly still excludes:** pointers and structs. An array also
-can't yet be passed as a function parameter or returned from one --
-exactly the pointer/array-decay machinery real C needs for that, which
-hasn't been built -- so for now an array is confined to the single
-function that declares it. For the same reason, indexing just a *row* of a
-multi-dimensional array (`grid[y]` on `int grid[H][W]` -- a pointer to the
-row, in real C) is a compile error; only a complete subscript chain
-(`grid[y][x]`) is supported. See codegen.rs's section for the rest of
-what's not yet supported there (general bounds checking, initializer
-lists, `++`/`--` on an element, a non-literal array length, and compound
-assignment's single-evaluation of its target).
+**v1 explicitly still excludes:** structs, and pointers as a general
+type. An array *can* be passed to a function (`void f(int a[], int n)`,
+`int *a`, `int g[][16]`), as a whole or as a row/sub-array of a
+multi-dimensional one -- but only as that one parameter form, not as a
+pointer value: there's no `*p`, no pointer arithmetic, no returning an
+array, and a row of a multi-dimensional array (`grid[y]`) can only be
+indexed on through to an element (`grid[y][x]`) or handed to a function
+that takes an array, not used as a value anywhere else. The entry
+function can't take array parameters either (a host can only pass it
+scalars). See codegen.rs's section for the rest of what's not yet
+supported there (general bounds checking, initializer lists, `++`/`--` on
+an element, a non-literal array length).
 
 **Pipeline status:** complete end-to-end for the scope above -- source
 string, `tokenize` (lexer.rs), `parse` (parser.rs), `compile_program`
@@ -173,7 +174,11 @@ type-checking results. `Expr` (`IntLit`/`BoolLit`/`Ident`/`Unary`/
 `Binary`/`Index`/`Assign`/`Call`, each carrying its 1-based source line via
 `Expr::line`) and `Stmt` (`Expr`/`VarDecl`/`ArrayDecl`/`If`/`While`/`For`/
 `Return`/`Break`/`Continue`, same line-carrying via `Stmt::line`), plus
-`Param`, `Function`, and `Lvalue`. `BinOp` doesn't distinguish signed from
+`Param`, `Function`, and `Lvalue`. `Expr::CompoundAssign` is its own node
+(not a rewrite into `Assign`), and `Param::array_inner_dims` records an
+array parameter's shape: `None` for a scalar, `Some(dimensions after the
+first)` for an array (the first dimension is never part of a parameter's
+type in C, so it isn't kept). `BinOp` doesn't distinguish signed from
 unsigned forms of `/`/`%`/the relational operators -- the AST is built
 before any type checking happens, so that split is codegen's job (see the
 Overview's design-problem notes above).
@@ -224,8 +229,16 @@ because they were asked for:
   case, and the reason this was added at all: `for (int i = 0; i < n;
   i++)` has to parse), but loses postfix's real "returns the *old*
   value" semantics on the rarer `x = i++ + 1` shape.
-- Compound assignment (`+=` through `>>=`), desugared to
-  `lvalue = lvalue OP rhs`.
+- Compound assignment (`+=` through `>>=`), kept as its own
+  `Expr::CompoundAssign` node rather than desugared to
+  `lvalue = lvalue OP rhs`: that rewrite would evaluate a side-effecting
+  subscript twice, where C evaluates it once (see `codegen.rs`).
+- Array parameters (`parse_params`): `T a[]`, `T a[N]`, `T *a`, and
+  `T g[][D1][D2]...`, with `const` accepted and ignored anywhere it
+  appears in C. The first dimension's length, if written, is parsed and
+  discarded (C ignores it); every later dimension must be a nonzero
+  integer literal. `T **a`, `T *a[3]` and a non-literal length are parse
+  errors.
 
 No parser-level ambiguity between a declaration and an expression
 statement: `CType::parse` cleanly recognizes exactly the tokens that
@@ -332,9 +345,14 @@ for the full detail on each; summarized:
   finished -- except the entry function's own parameters, which are
   reserved as slots `0..params.len()` up front regardless of compile
   order, since that's the one placement `run_with_args` actually depends
-  on. A call site compiles its arguments into the callee's fixed
-  parameter slots directly (no stack frame to push them onto), then
-  emits `Call`; the callee's `return` emits `Return` (not `Halt` --
+  on. A call site evaluates *every* argument onto the stack first,
+  then stores them into the callee's fixed parameter slots (no stack
+  frame to push them onto; last argument first, since it's on top), then
+  emits `Call`. Storing each argument as it was evaluated would let a
+  later argument's own call to the same function -- `add(1, add(2, 3))`,
+  `max(a, max(b, c))` -- overwrite the slots an earlier argument had
+  already filled, which an earlier version of this compiler did,
+  miscompiling that shape (`add(1, add(2, 3))` gave 7, not 6); the callee's `return` emits `Return` (not `Halt` --
   only the entry function halts the whole program), leaving its value (if
   any) on the shared stack for the call site to use. Calling a `void`
   function as a bare statement is fine; using its "result" as a value is
@@ -393,9 +411,9 @@ original multi-function design notes) enforced by erroring in
     rejected with a clean error (as a read or as an assignment target), as
     is indexing with *more* subscripts than the array has dimensions, or
     indexing something that isn't a declared array at all (a call result,
-    say). Passing a multi-dimensional array, or a row of one, to another
-    function is blocked by the same missing pointer machinery as passing
-    a 1D array is.
+    say). The one place a partial subscript *is* allowed is as an argument
+    to a function whose parameter is an array -- see **Array parameters**
+    below.
   - **Heap addresses are a single global resource, not per-function,
     unlike locals**: one `next_heap_slot` counter is threaded across
     every function's compilation the same way `next_slot` already is,
@@ -413,11 +431,49 @@ original multi-function design notes) enforced by erroring in
     that *one* array's own declared range (`Codegen::literal_index_value`/
     `check_literal_index_bounds`) -- a non-literal out-of-range index
     stays entirely unchecked, by design, not by oversight.
-  - **An array can't be passed to or returned from a function yet** --
-    there's no parameter or return type for "array of T" (that's real
-    C's pointer/array-decay machinery, and `CType` has no pointer variant
-    at all), so an array is confined to the single function that
-    declares it.
+  - **Array parameters**: `T a[]`, `T a[N]` and `T *a` are all the same
+    one-dimensional array parameter, and `T g[][D1][D2]...` is a
+    multi-dimensional one. What's passed is the array's heap base
+    address, so the callee reads and writes the *caller's* elements, like
+    C. `Param::array_inner_dims` records every dimension after the first;
+    a parameter's `ArrayInfo` has `outer_len_known: false` (address
+    arithmetic never reads `dims[0]`, only the strides after it, so the
+    one effect is that a literal subscript on that dimension isn't
+    compile-time bounds-checked -- there's nothing to check it against;
+    the inner dimensions still are). A call site (`compile_array_arg`)
+    accepts a whole array (a local one, or the caller's own array
+    parameter passed straight on) or a *sub-array*: `g[y]` on a 2D array
+    is row `y`, `c[a]` on a 3D array is a 2D plane, passed as the address
+    of its first element (`base + Horner offset * the size of one
+    sub-array`), like C's array-to-pointer decay. The argument's element
+    type must equal the parameter's, and its dimensions after the first
+    must equal the parameter's declared inner dimensions exactly (C's
+    compatible-pointer rule; the first dimension never has to match). A
+    shape or element-type mismatch is a compile error naming both shapes
+    (`argument 1 of 'f' is int[2][4], but the parameter is int[][5]`), as
+    is passing an element where an array is expected, a scalar where an
+    array is expected, or an array where a scalar is expected. Not
+    supported: returning an array, array parameters on the *entry*
+    function (a host can only pass it scalars), `T **`, arrays of
+    pointers, and any other use of a row as a value. This is deliberately
+    only the array-parameter form of a pointer, not a pointer type:
+    `*p` and pointer arithmetic still don't parse.
+  - **Compound assignment evaluates its target once**
+    (`Expr::CompoundAssign`, `Codegen::compile_compound_assign`):
+    `a[i = i + 1] += 5` bumps `i` once, as in C. A bare name has no
+    subscripts, so it compiles as `name = name OP rhs`. For an array
+    element, each *impure* subscript -- one containing an assignment or a
+    call (`has_side_effects`) -- is evaluated once into a hidden
+    temporary local (named with a leading `$`, which can't appear in a C
+    identifier, so it can't collide with a user's variable) and the
+    element is read and written back through that; a pure subscript (the
+    usual `a[i] += x`, `m[y][x] += x`) is left in place, so every
+    ordinary compound assignment compiles to the identical bytecode it
+    always did (pinned by a test that compares the compiled `Program`s),
+    and literal subscripts are never hoisted, so their compile-time
+    bounds checks still apply. A user's own explicit
+    `a[i = i + 1] = a[i = i + 1] + 5` is left exactly as written (two
+    evaluations -- undefined behavior in C, so not compared against gcc).
 
 **Also not yet supported, honestly, not silently:** block-scoped
 shadowing (one flat name table per function -- a nested redeclaration
@@ -426,14 +482,7 @@ block ends); mixed-type arithmetic promotion (a binary op's type is
 whichever operand's type is known, with no modeling of C's real
 usual-arithmetic-conversion rules between two *different* known types);
 `++`/`--` on an array element; an array initializer list; a
-non-literal array length; and **single evaluation of a compound
-assignment's target**: `lvalue OP= rhs` is desugared by the *parser* to
-`lvalue = lvalue OP rhs`, which evaluates `lvalue`'s subscript
-expressions twice. That's invisible unless a subscript has a side effect,
-but then it diverges from real C: `a[i = i + 1] += 5` leaves `i == 2`
-here and `i == 1` under gcc (verified against gcc 13.3.0, for 1D and 2D
-arrays alike). Fixing it properly needs the AST to carry compound
-assignment as its own node instead of desugaring it away.
+non-literal array length.
 
 **Verified (this sandbox):** 49/49 tests (lexer+types+parser+codegen
 combined: 34 + 15 new), covering simple arithmetic, `if`/`else` chains
@@ -535,3 +584,47 @@ counts), a 3x4x5 array with signed `%` on negative operands (6 inputs), a
 as the seed's bit pattern), and two functions each with their own 2D array
 (6 inputs). The same harness reports failures against a deliberately broken
 stride, so a pass here isn't vacuous.
+
+**Verified (this sandbox), compound-assignment, call-ordering and array-
+parameter additions:** 125/125 gindema-cc tests (up from 85): 8 new parser
+tests (every compound operator mapping to its binary operator, right
+associativity, a non-lvalue target still being an error, and every
+spelling of an array parameter -- `[]`, `[N]`, `*`, `const` in each
+position, multi-dimensional, mixed with scalars -- plus the shapes that
+must be parse errors), 1 new types test (`CType::c_name`) and 31 new
+codegen tests (a side-effecting subscript evaluated exactly once in 1D, in
+2D, on both subscripts, and in a loop; a call in a subscript; a pure
+subscript compiling to bytecode identical to the explicit
+read-modify-write; the three nested-same-function-call shapes; and for
+array parameters: caller-visible writes, every spelling, 2D and 3D
+passing, a row and a 3D plane as arguments, a parameter passed on,
+aliasing, `uint32_t` wraparound, two helpers' arrays not mixing, the
+first-dimension exemption and the inner-dimension bounds check, and each
+class of mismatch -- element type, row length, dimension count, scalar
+vs. array both ways, an element, a literal out-of-range row, the entry
+function, wrong argument count -- as a clean compile error). Three parser
+tests that asserted compound assignment's old desugared shape were
+rewritten for `Expr::CompoundAssign`; earlier verification paragraphs
+above that say "desugared" describe those tests as they were then.
+Mutation-checked: disabling subscript hoisting fails 3 unit tests,
+restoring the old store-each-argument-as-evaluated order fails 3,
+disabling the shape check fails 2, bounds-checking a parameter's first
+dimension fails 5, and removing the entry-function check fails 1. Full
+workspace fmt / clippy `-D warnings` / test sweep clean.
+
+**Real cross-check against gcc 13.3.0, same additions:** 116/116 identical
+(the earlier 48 plus 68 new) across eleven programs. The six new ones: 1D
+array parameters in every spelling, with an array parameter passed on to
+another function (16 inputs); the 12x16 cave generator split into six
+functions that pass its 2D grids around with `int g[][16]` parameters
+(24 inputs: 6 seeds x 4 round counts); row and 3D-plane passing (7);
+`uint32_t`/`uint64_t` array parameters, including `i64::MAX` and `-1` as
+the seed's bit pattern (6); nested same-function calls mixed with array
+arguments (7); and compound assignments whose subscripts have side
+effects, in a loop, on 1D and 2D targets (8). Calls whose side effects
+interact are kept in separate statements, since C leaves operand order
+unspecified within one expression. The harness fails against each
+deliberately broken variant: dropping the row stride fails `rows` (0/7),
+a wrong base address fails the multi-array programs, disabling hoisting
+fails the side-effect program (1/8), and the old call ordering fails
+`clobber` (0/7).

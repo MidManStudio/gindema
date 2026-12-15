@@ -93,7 +93,7 @@ const MAX_LOCALS: u8 = u8::MAX;
 
 /// Compiles `source` from scratch (tokenize, parse, codegen) via
 /// [`compile_program`] -- see that function's doc comment for what
-/// "the first function is the entry point, and a function may only call
+/// "the last function is the entry point, and a function may only call
 /// one defined earlier in the file" means for multi-function source.
 pub fn compile(source: &str) -> Result<Program, CcError> {
     let functions = crate::parser::parse(source)?;
@@ -184,6 +184,19 @@ pub fn compile_program(functions: &[Function]) -> Result<Program, CcError> {
     builder.jump(labels[entry_idx]);
 
     let entry = &functions[entry_idx];
+    // The host can only hand the entry function scalar arguments (see
+    // `Vm::run_with_args`); an array parameter would need a heap address
+    // that something outside the program had already filled in.
+    if let Some(p) = entry.params.iter().find(|p| p.array_inner_dims.is_some()) {
+        return Err(CcError::Parse(
+            entry.line,
+            format!(
+                "the entry function '{}' can't take the array parameter '{}': a host can only \
+                 pass it scalar arguments",
+                entry.name, p.name
+            ),
+        ));
+    }
     let mut next_slot: u8 = 0;
     let mut entry_param_slots = Vec::with_capacity(entry.params.len());
     for _ in &entry.params {
@@ -219,15 +232,36 @@ pub fn compile_program(functions: &[Function]) -> Result<Program, CcError> {
             }
             slots
         };
+        // An array parameter's slot holds the caller's array base address,
+        // so it registers as an array (same as a locally declared one,
+        // just with an unknown outer length), never as a scalar local.
+        let mut arrays = HashMap::new();
         for (p, &slot) in f.params.iter().zip(param_slots.iter()) {
-            locals.insert(p.name.clone(), (slot, p.ty));
+            match &p.array_inner_dims {
+                None => {
+                    locals.insert(p.name.clone(), (slot, p.ty));
+                }
+                Some(inner) => {
+                    let mut dims = vec![0];
+                    dims.extend_from_slice(inner);
+                    arrays.insert(
+                        p.name.clone(),
+                        ArrayInfo {
+                            base_addr_slot: slot,
+                            elem_ty: p.ty,
+                            dims,
+                            outer_len_known: false,
+                        },
+                    );
+                }
+            }
         }
 
         let mut cg = Codegen {
             builder: &mut builder,
             locals,
             next_slot,
-            arrays: HashMap::new(),
+            arrays,
             next_heap_slot,
             return_ty: f.return_ty,
             loop_labels: Vec::new(),
@@ -245,7 +279,9 @@ pub fn compile_program(functions: &[Function]) -> Result<Program, CcError> {
             // truncated value -- every other invariant in this file
             // assumes a local of a 32-bit type always already holds its
             // canonical truncated/sign-extended form.
-            if p.ty.is_32_bit() {
+            // (An array parameter's slot holds an address, not an element
+            // value -- truncating it as if it were one would be wrong.)
+            if p.array_inner_dims.is_none() && p.ty.is_32_bit() {
                 cg.builder.load_local(slot);
                 cg.emit_truncate(p.ty)?;
                 cg.builder.store_local(slot);
@@ -276,6 +312,11 @@ pub fn compile_program(functions: &[Function]) -> Result<Program, CcError> {
                 label: labels[i],
                 param_slots,
                 param_types: f.params.iter().map(|p| p.ty).collect(),
+                param_arrays: f
+                    .params
+                    .iter()
+                    .map(|p| p.array_inner_dims.clone())
+                    .collect(),
                 return_ty: f.return_ty,
             },
         );
@@ -297,7 +338,12 @@ pub fn compile_program(functions: &[Function]) -> Result<Program, CcError> {
 struct FunctionInfo {
     label: LabelId,
     param_slots: Vec<u8>,
+    /// Each parameter's type -- for an array parameter, its element type.
     param_types: Vec<CType>,
+    /// Parallel to `param_types`: `None` for a scalar parameter,
+    /// `Some(inner_dims)` for an array parameter (see
+    /// [`crate::ast::Param::array_inner_dims`]).
+    param_arrays: Vec<Option<Vec<u32>>>,
     return_ty: CType,
 }
 
@@ -312,11 +358,21 @@ struct FunctionInfo {
 /// elements are stored row-major, exactly like real C's own flat memory
 /// layout for a multi-dimensional array: `m[y][x]` lives at
 /// `base + y * 4 + x`. See [`Codegen::emit_element_address`].
+///
+/// An array *parameter* has the same layout, with one difference:
+/// `outer_len_known` is `false` and `dims[0]` is a meaningless
+/// placeholder, because C doesn't make a parameter's first dimension part
+/// of its type (`int a[10]` as a parameter is just `int *a`). Address
+/// arithmetic never reads `dims[0]` (only the strides `dims[1..]` matter),
+/// so the one thing that changes is that literal subscripts on that
+/// dimension aren't bounds-checked -- there's nothing to check them
+/// against.
 #[derive(Debug, Clone)]
 struct ArrayInfo {
     base_addr_slot: u8,
     elem_ty: CType,
     dims: Vec<u32>,
+    outer_len_known: bool,
 }
 
 struct Codegen<'a> {
@@ -364,10 +420,19 @@ struct Codegen<'a> {
 
 impl<'a> Codegen<'a> {
     fn lookup(&self, name: &str, line: usize) -> Result<(u8, CType), CcError> {
-        self.locals
-            .get(name)
-            .copied()
-            .ok_or_else(|| CcError::Parse(line, format!("undeclared variable '{name}'")))
+        self.locals.get(name).copied().ok_or_else(|| {
+            if self.arrays.contains_key(name) {
+                CcError::Parse(
+                    line,
+                    format!(
+                        "array '{name}' can only be indexed, or passed to a function \
+                         parameter declared as an array"
+                    ),
+                )
+            } else {
+                CcError::Parse(line, format!("undeclared variable '{name}'"))
+            }
+        })
     }
 
     /// The value of `index`, if it's a compile-time constant this file
@@ -410,6 +475,39 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
+    /// Walks an [`Expr::Index`] chain down to its root expression,
+    /// collecting every subscript along the way, outermost array
+    /// dimension first: for `m[i][j]` that's `(m, [i, j])`; for a
+    /// non-`Index` expression it's `(expr, [])`.
+    fn collect_subscripts(expr: &Expr) -> (&Expr, Vec<&Expr>) {
+        let mut indices = Vec::new();
+        let mut root = expr;
+        while let Expr::Index(inner_base, inner_index, _) = root {
+            indices.push(inner_index.as_ref());
+            root = inner_base.as_ref();
+        }
+        indices.reverse();
+        (root, indices)
+    }
+
+    /// Whether evaluating `expr` could change anything observable: it
+    /// contains an assignment or a call somewhere. A subscript without
+    /// either is *pure* -- evaluating it twice is indistinguishable from
+    /// evaluating it once, so only an impure one needs hoisting out of a
+    /// compound assignment's target (see
+    /// [`Codegen::compile_compound_assign`]).
+    fn has_side_effects(expr: &Expr) -> bool {
+        match expr {
+            Expr::Assign(..) | Expr::CompoundAssign(..) | Expr::Call(..) => true,
+            Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Ident(..) => false,
+            Expr::Unary(_, inner, _) => Self::has_side_effects(inner),
+            Expr::Binary(_, l, r, _) => Self::has_side_effects(l) || Self::has_side_effects(r),
+            Expr::Index(base, index, _) => {
+                Self::has_side_effects(base) || Self::has_side_effects(index)
+            }
+        }
+    }
+
     /// Resolves the array element `base[index]` (the shape both
     /// [`Expr::Index`] and [`Lvalue::Index`] carry) to the declared
     /// array's layout plus every subscript, outermost first. `base` is
@@ -429,13 +527,8 @@ impl<'a> Codegen<'a> {
         base: &'e Expr,
         index: &'e Expr,
     ) -> Result<(ArrayInfo, Vec<&'e Expr>), CcError> {
-        let mut indices = vec![index];
-        let mut root = base;
-        while let Expr::Index(inner_base, inner_index, _) = root {
-            indices.push(inner_index.as_ref());
-            root = inner_base.as_ref();
-        }
-        indices.reverse();
+        let (root, mut indices) = Self::collect_subscripts(base);
+        indices.push(index);
         let (name, name_line) = match root {
             Expr::Ident(name, line) => (name, *line),
             other => {
@@ -476,7 +569,10 @@ impl<'a> Codegen<'a> {
     /// is out of bounds in real C too, just silently aliasing the next
     /// row there instead of erroring).
     fn check_element_bounds(info: &ArrayInfo, indices: &[&Expr]) -> Result<(), CcError> {
-        for (index, &dim) in indices.iter().zip(&info.dims) {
+        for (k, (index, &dim)) in indices.iter().zip(&info.dims).enumerate() {
+            if k == 0 && !info.outer_len_known {
+                continue;
+            }
             Self::check_literal_index_bounds(index, dim)?;
         }
         Ok(())
@@ -586,6 +682,7 @@ impl<'a> Codegen<'a> {
                 base_addr_slot: addr_slot,
                 elem_ty,
                 dims: dims.to_vec(),
+                outer_len_known: true,
             },
         );
         Ok(())
@@ -875,6 +972,12 @@ impl<'a> Codegen<'a> {
             Expr::Assign(Lvalue::Index(base, index), _, _) => {
                 Ok(Some(self.resolve_element(base, index)?.0.elem_ty))
             }
+            Expr::CompoundAssign(Lvalue::Ident(name), _, _, line) => {
+                Ok(Some(self.lookup(name, *line)?.1))
+            }
+            Expr::CompoundAssign(Lvalue::Index(base, index), _, _, _) => {
+                Ok(Some(self.resolve_element(base, index)?.0.elem_ty))
+            }
             Expr::Unary(UnOp::Not, _, _) => Ok(Some(CType::Bool)),
             Expr::Unary(UnOp::Neg | UnOp::BitNot, inner, _) => self.infer_type(inner),
             Expr::Binary(
@@ -960,6 +1063,9 @@ impl<'a> Codegen<'a> {
                 self.builder.store_heap();
                 Ok(())
             }
+            Expr::CompoundAssign(lvalue, op, rhs, line) => {
+                self.compile_compound_assign(lvalue, *op, rhs, *line)
+            }
             Expr::Call(name, args, line) => {
                 let ret_ty = self.compile_call_common(name, args, *line)?;
                 if ret_ty == CType::Void {
@@ -982,8 +1088,180 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    /// Compiles a call to `name` with `args`: evaluates each argument and
-    /// stores it into the callee's own fixed parameter slot (there are no
+    /// Compiles argument number `arg_no` (1-based) of a call to `callee`,
+    /// where that parameter is an array of `elem_ty` with the given inner
+    /// dimensions: leaves the argument's heap base address on the stack.
+    ///
+    /// The argument is either a whole array (`g`, a local array or an
+    /// array parameter of the caller's own) or a *sub-array* of one --
+    /// `g[y]` on a 2D array is row `y`, and passes the address of that
+    /// row's first element, exactly like C's own array-to-pointer decay.
+    /// An element (`g[y][x]`, one subscript per dimension) is a scalar,
+    /// not an array, and is an error.
+    ///
+    /// The argument's element type must equal the parameter's, and its
+    /// remaining dimensions (everything after the first) must equal the
+    /// parameter's declared inner dimensions -- real C's compatible-
+    /// pointer-type rule. The first dimension's length never has to
+    /// match, since a parameter doesn't have one.
+    fn compile_array_arg(
+        &mut self,
+        arg: &Expr,
+        callee: &str,
+        arg_no: usize,
+        elem_ty: CType,
+        inner: &[u32],
+    ) -> Result<(), CcError> {
+        let line = arg.line();
+        let expected = Self::shape_string(elem_ty, None, inner);
+        let (root, indices) = Self::collect_subscripts(arg);
+        let info = match root {
+            Expr::Ident(name, _) => self.arrays.get(name).cloned(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            CcError::Parse(
+                line,
+                format!(
+                    "argument {arg_no} of '{callee}' must be an array (a parameter of type \
+                     {expected})"
+                ),
+            )
+        })?;
+        let given = indices.len();
+        if given >= info.dims.len() {
+            return Err(CcError::Parse(
+                line,
+                format!(
+                    "argument {arg_no} of '{callee}' must be an array of type {expected}, but \
+                     this is a single element, not an array"
+                ),
+            ));
+        }
+        let view = &info.dims[given..];
+        let outer = if given == 0 && !info.outer_len_known {
+            None
+        } else {
+            Some(view[0])
+        };
+        let actual = Self::shape_string(info.elem_ty, outer, &view[1..]);
+        if info.elem_ty != elem_ty || view[1..] != *inner {
+            return Err(CcError::Parse(
+                line,
+                format!(
+                    "argument {arg_no} of '{callee}' is {actual}, but the parameter is {expected}"
+                ),
+            ));
+        }
+        for (k, index) in indices.iter().enumerate() {
+            if k == 0 && !info.outer_len_known {
+                continue;
+            }
+            Self::check_literal_index_bounds(index, info.dims[k])?;
+        }
+        self.builder.load_local(info.base_addr_slot);
+        if given > 0 {
+            // Address of the sub-array's first element: the Horner offset
+            // over the subscripts given, scaled by the size of one
+            // sub-array (the product of the dimensions left over).
+            self.compile_expr(indices[0])?;
+            for (&index, &dim) in indices.iter().zip(&info.dims).skip(1) {
+                let dim_const = self.const_index(Value::Int(i64::from(dim)), index.line())?;
+                self.builder.load_const(dim_const);
+                self.builder.mul_wrap();
+                self.compile_expr(index)?;
+                self.builder.add_wrap();
+            }
+            let stride = view
+                .iter()
+                .try_fold(1i64, |acc, &d| acc.checked_mul(i64::from(d)))
+                .ok_or_else(|| CcError::Parse(line, "array dimensions overflow".to_string()))?;
+            if stride != 1 {
+                let stride_const = self.const_index(Value::Int(stride), line)?;
+                self.builder.load_const(stride_const);
+                self.builder.mul_wrap();
+            }
+            self.builder.add_wrap();
+        }
+        Ok(())
+    }
+
+    /// `int[][16]`, `uint32_t[12][16]`, `int[]` -- an array type as C
+    /// spells it, for error messages. `outer` is `None` when the first
+    /// dimension is unknown (a parameter's).
+    fn shape_string(elem_ty: CType, outer: Option<u32>, inner: &[u32]) -> String {
+        let mut out = String::from(elem_ty.c_name());
+        match outer {
+            Some(n) => out.push_str(&format!("[{n}]")),
+            None => out.push_str("[]"),
+        }
+        for d in inner {
+            out.push_str(&format!("[{d}]"));
+        }
+        out
+    }
+
+    /// `lvalue OP= rhs`, evaluating the target's subscripts exactly once,
+    /// like real C (`a[i = i + 1] += 5` bumps `i` once, not twice).
+    ///
+    /// A bare name has no subscripts, so reading it and assigning to it
+    /// is exactly `name = name OP rhs`. For an array element, each
+    /// *impure* subscript (one containing an assignment or a call -- see
+    /// [`Codegen::has_side_effects`]) is evaluated once into a hidden
+    /// temporary local, and the element is then read and written back
+    /// through that temporary instead; a pure subscript (the usual
+    /// `a[i] += x`, `m[y][x] += x`) is left in place, since evaluating it
+    /// twice is unobservable. That keeps every ordinary compound
+    /// assignment compiling to the same instructions it always did.
+    /// Literal subscripts are never hoisted, so their compile-time bounds
+    /// checks still apply.
+    ///
+    /// The temporary's name starts with `$`, which can't appear in a C
+    /// identifier, so it can never collide with a user's variable.
+    fn compile_compound_assign(
+        &mut self,
+        lvalue: &Lvalue,
+        op: BinOp,
+        rhs: &Expr,
+        line: usize,
+    ) -> Result<(), CcError> {
+        let target = match lvalue {
+            Lvalue::Ident(name) => Lvalue::Ident(name.clone()),
+            Lvalue::Index(base, index) => {
+                let (info, indices) = self.resolve_element(base, index)?;
+                Self::check_element_bounds(&info, &indices)?;
+                let (root, _) = Self::collect_subscripts(base);
+                let mut stable: Vec<Expr> = Vec::with_capacity(indices.len());
+                for sub in &indices {
+                    if Self::has_side_effects(sub) {
+                        self.compile_expr(sub)?;
+                        let slot = self.alloc_slot(line)?;
+                        self.builder.store_local(slot);
+                        let temp = format!("${slot}");
+                        self.locals.insert(temp.clone(), (slot, CType::Long));
+                        stable.push(Expr::Ident(temp, sub.line()));
+                    } else {
+                        stable.push((*sub).clone());
+                    }
+                }
+                let last = stable.pop().expect("an element access has a subscript");
+                let mut rebuilt_base = root.clone();
+                for sub in stable {
+                    rebuilt_base = Expr::Index(Box::new(rebuilt_base), Box::new(sub), line);
+                }
+                Lvalue::Index(Box::new(rebuilt_base), Box::new(last))
+            }
+        };
+        let read = match &target {
+            Lvalue::Ident(name) => Expr::Ident(name.clone(), line),
+            Lvalue::Index(base, index) => Expr::Index(base.clone(), index.clone(), line),
+        };
+        let combined = Expr::Binary(op, Box::new(read), Box::new(rhs.clone()), line);
+        self.compile_expr(&Expr::Assign(target, Box::new(combined), line))
+    }
+
+    /// Compiles a call to `name` with `args`: evaluates every argument,
+    /// then stores each into the callee's own fixed parameter slot (there are no
     /// per-call stack frames in `gindema-vm`, so a callee's parameters are
     /// just more fixed locals the caller writes into directly, not
     /// pushed as part of a frame), then emits the `Call` itself. Returns
@@ -1013,11 +1291,19 @@ impl<'a> Codegen<'a> {
                 ),
             ));
         }
-        for (arg, (&slot, &ty)) in args
-            .iter()
-            .zip(info.param_slots.iter().zip(info.param_types.iter()))
-        {
-            self.compile_expr_as(arg, ty)?;
+        // Every argument is evaluated onto the stack *first*, and only
+        // then stored into the callee's parameter slots (last argument
+        // first, since it's on top). Storing each one as it's evaluated
+        // would let a later argument's own call to this same function --
+        // `add(1, add(2, 3))`, or `max(a, max(b, c))` -- overwrite the
+        // slots an earlier argument had already been stored into.
+        for (i, (arg, &ty)) in args.iter().zip(info.param_types.iter()).enumerate() {
+            match &info.param_arrays[i] {
+                None => self.compile_expr_as(arg, ty)?,
+                Some(inner) => self.compile_array_arg(arg, name, i + 1, ty, inner)?,
+            }
+        }
+        for &slot in info.param_slots.iter().rev() {
             self.builder.store_local(slot);
         }
         self.builder.call(info.label);
@@ -2159,5 +2445,477 @@ mod tests {
         // 65536 * 65536 = 2^32, one past u32::MAX.
         let err = compile("int f() { int m[65536][65536]; return 0; }").unwrap_err();
         assert!(matches!(err, CcError::Parse(_, _)));
+    }
+    // ---- compound assignment evaluates its target's subscripts once ----
+
+    #[test]
+    fn compound_assignment_evaluates_a_side_effecting_subscript_once() {
+        // Real C (gcc 13.3.0 confirmed): i ends at 1, a[1] at 5 -> 15.
+        let src = "int f() { int a[4]; int i = 0; a[i = i + 1] += 5; return i * 10 + a[1]; }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(15)));
+    }
+
+    #[test]
+    fn the_same_holds_for_two_dimensional_targets_and_for_both_subscripts() {
+        let one =
+            "int f() { int a[2][4]; int i = 0; a[1][i = i + 1] += 5; return i * 10 + a[1][1]; }";
+        assert_eq!(run(one, &[]).unwrap(), Some(Value::Int(15)));
+        // Both subscripts impure: i bumped once (1), j bumped once (2).
+        let both = "int f() {\n\
+                    \tint m[3][4]; int i = 0; int j = 0;\n\
+                    \tm[i = i + 1][j = j + 2] += 7;\n\
+                    \treturn i * 100 + j * 10 + m[1][2];\n\
+                    }";
+        assert_eq!(run(both, &[]).unwrap(), Some(Value::Int(100 + 20 + 7)));
+    }
+
+    #[test]
+    fn a_side_effecting_subscript_in_a_loop_advances_exactly_once_per_iteration() {
+        let src = "int f(int n) {\n\
+                    \tint a[8]; int i = 0;\n\
+                    \tfor (int k = 0; k < 8; k++) { a[k] = 0; }\n\
+                    \tfor (int r = 0; r < n; r++) { a[i = (i + 3) % 8] += r + 1; }\n\
+                    \tint sum = 0;\n\
+                    \tfor (int k = 0; k < 8; k++) { sum = sum * 3 + a[k]; }\n\
+                    \treturn sum * 10 + i;\n\
+                    }";
+        for n in [0i64, 1, 2, 5, 8, 13] {
+            let (mut a, mut i) = ([0i64; 8], 0i64);
+            for r in 0..n {
+                i = (i + 3) % 8;
+                a[i as usize] += r + 1;
+            }
+            let sum = a.iter().fold(0i64, |acc, &v| acc * 3 + v);
+            assert_eq!(
+                run(src, &[Value::Int(n)]).unwrap(),
+                Some(Value::Int(sum * 10 + i)),
+                "n = {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_call_in_a_compound_assignments_subscript_still_computes_the_right_element() {
+        let src = "int pick(int n) { return n + 1; }\n\
+                    int main() {\n\
+                    \tint a[6];\n\
+                    \tfor (int k = 0; k < 6; k++) { a[k] = k; }\n\
+                    \ta[pick(2)] += 10;\n\
+                    \treturn a[3] * 100 + a[2];\n\
+                    }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(13 * 100 + 2)));
+    }
+
+    #[test]
+    fn an_explicit_read_modify_write_is_not_merged_into_a_compound_assignment() {
+        // `a[i = i + 1] = a[i = i + 1] + 5` really does contain two
+        // subscript evaluations -- it's undefined behavior in C, so this
+        // isn't compared against gcc; it only pins that gindema-cc keeps
+        // the user's explicit form as written rather than recognizing and
+        // rewriting it (i ends at 2, the write lands on a[2]).
+        let src = "int f() {\n\
+                    \tint a[4]; int i = 0;\n\
+                    \ta[i = i + 1] = a[i = i + 1] + 5;\n\
+                    \treturn i * 10 + a[2];\n\
+                    }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(25)));
+    }
+
+    #[test]
+    fn compound_assignment_is_also_a_value_for_both_kinds_of_target() {
+        let src = "int f() {\n\
+                    \tint a[3]; int x = 1;\n\
+                    \ta[1] = 6;\n\
+                    \tint p = (x += 3);\n\
+                    \tint q = (a[1] -= 4);\n\
+                    \treturn p * 100 + q * 10 + x + a[1];\n\
+                    }";
+        // p = 4, q = 2, x = 4, a[1] = 2.
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(400 + 20 + 4 + 2)));
+    }
+
+    #[test]
+    fn compound_assignment_respects_the_targets_type() {
+        let src = "uint32_t f() { uint32_t a[2]; a[1] = 0; a[1] -= 1; a[1] += 3; return a[1]; }";
+        // 0 - 1 wraps to u32::MAX, + 3 wraps to 2.
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(2)));
+    }
+
+    #[test]
+    fn a_pure_subscript_compiles_to_the_exact_same_bytecode_as_before() {
+        // Nothing impure in the subscripts, so nothing is hoisted: the
+        // compound form must produce identical bytecode to the explicit
+        // read-modify-write it stands for.
+        for (compound, explicit) in [
+            (
+                "int f(int i) { int a[4]; a[i] += 1; return a[i]; }",
+                "int f(int i) { int a[4]; a[i] = a[i] + 1; return a[i]; }",
+            ),
+            (
+                "int f(int y, int x) { int m[3][4]; m[y][x] *= 2; return m[y][x]; }",
+                "int f(int y, int x) { int m[3][4]; m[y][x] = m[y][x] * 2; return m[y][x]; }",
+            ),
+            (
+                "int f(int x) { x ^= 3; return x; }",
+                "int f(int x) { x = x ^ 3; return x; }",
+            ),
+        ] {
+            assert_eq!(
+                compile(compound).unwrap(),
+                compile(explicit).unwrap(),
+                "{compound}"
+            );
+        }
+    }
+
+    // ---- arguments are all evaluated before any parameter slot is written ----
+
+    #[test]
+    fn a_nested_call_to_the_same_function_doesnt_clobber_earlier_arguments() {
+        let src = "int add(int a, int b) { return a + b; }\n\
+                    int main() { return add(1, add(2, 3)); }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(6)));
+    }
+
+    #[test]
+    fn a_call_reaching_the_same_function_indirectly_doesnt_clobber_either() {
+        let src = "int add(int a, int b) { return a + b; }\n\
+                    int helper(int x) { return add(x, 10); }\n\
+                    int main() { return add(5, helper(7)); }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(22)));
+    }
+
+    #[test]
+    fn max_of_max_and_a_three_way_nested_call_both_come_out_right() {
+        let src = "int max2(int a, int b) { if (a > b) { return a; } return b; }\n\
+                    int sub3(int a, int b, int c) { return a * 100 + b * 10 + c; }\n\
+                    int main(int x, int y, int z) {\n\
+                    \treturn max2(x, max2(y, z)) * 1000 + sub3(sub3(1, 2, 3) % 7, sub3(4, 5, 6) % 7, sub3(7, 8, 9) % 7);\n\
+                    }";
+        let max2 = |a: i64, b: i64| if a > b { a } else { b };
+        let sub3 = |a: i64, b: i64, c: i64| a * 100 + b * 10 + c;
+        for (x, y, z) in [(1i64, 2, 3), (9, 4, 6), (5, 5, 5), (-3, -8, -1)] {
+            let expect = max2(x, max2(y, z)) * 1000
+                + sub3(sub3(1, 2, 3) % 7, sub3(4, 5, 6) % 7, sub3(7, 8, 9) % 7);
+            assert_eq!(
+                run(src, &[Value::Int(x), Value::Int(y), Value::Int(z)]).unwrap(),
+                Some(Value::Int(expect)),
+                "({x}, {y}, {z})"
+            );
+        }
+    }
+    // ---- passing arrays to functions ----
+
+    fn is_compile_error(src: &str) -> bool {
+        matches!(compile(src), Err(CcError::Parse(_, _)))
+    }
+
+    #[test]
+    fn a_callee_reads_and_writes_the_callers_array() {
+        let src = "void fill(int a[], int n, int v) {\n\
+                    \tfor (int i = 0; i < n; i++) { a[i] = v + i; }\n\
+                    }\n\
+                    int sum(int a[], int n) {\n\
+                    \tint s = 0;\n\
+                    \tfor (int i = 0; i < n; i++) { s += a[i]; }\n\
+                    \treturn s;\n\
+                    }\n\
+                    int main(int n, int v) {\n\
+                    \tint arr[8];\n\
+                    \tfill(arr, n, v);\n\
+                    \treturn sum(arr, n);\n\
+                    }";
+        for (n, v) in [(1i64, 5i64), (4, 0), (8, 10), (3, -2)] {
+            let expect: i64 = (0..n).map(|i| v + i).sum();
+            assert_eq!(
+                run(src, &[Value::Int(n), Value::Int(v)]).unwrap(),
+                Some(Value::Int(expect)),
+                "n = {n}, v = {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn pointer_and_sized_and_const_spellings_all_behave_like_a_plain_array_parameter() {
+        for decl in ["int a[]", "int a[8]", "int *a", "const int *a"] {
+            let src = format!(
+                "int first_plus_last(int n, {decl}) {{ return a[0] + a[n - 1]; }}\n\
+                 int main() {{\n\
+                 \tint arr[4];\n\
+                 \tarr[0] = 10; arr[1] = 20; arr[2] = 30; arr[3] = 40;\n\
+                 \treturn first_plus_last(4, arr);\n\
+                 }}"
+            );
+            assert_eq!(run(&src, &[]).unwrap(), Some(Value::Int(50)), "{decl}");
+        }
+    }
+
+    #[test]
+    fn a_two_dimensional_array_passes_with_its_row_length_in_the_parameter() {
+        for decl in ["int g[][4]", "int g[3][4]", "int g[99][4]"] {
+            let src = format!(
+                "void fill(int rows, {decl}) {{\n\
+                 \tfor (int y = 0; y < rows; y++) {{\n\
+                 \t\tfor (int x = 0; x < 4; x++) {{ g[y][x] = y * 10 + x; }}\n\
+                 \t}}\n\
+                 }}\n\
+                 int main() {{\n\
+                 \tint grid[3][4];\n\
+                 \tfill(3, grid);\n\
+                 \treturn grid[2][3] * 100 + grid[1][2] * 10 + grid[0][1];\n\
+                 }}"
+            );
+            // 23, 12, 1.
+            assert_eq!(
+                run(&src, &[]).unwrap(),
+                Some(Value::Int(23 * 100 + 12 * 10 + 1)),
+                "{decl}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_array_parameter_can_be_passed_on_to_another_function() {
+        let src = "int leaf(int a[], int i) { return a[i] * 2; }\n\
+                    int mid(int a[], int i) { return leaf(a, i) + leaf(a, i + 1); }\n\
+                    int main() {\n\
+                    \tint arr[4];\n\
+                    \tarr[0] = 1; arr[1] = 2; arr[2] = 3; arr[3] = 4;\n\
+                    \treturn mid(arr, 1);\n\
+                    }";
+        // 2*2 + 3*2.
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(10)));
+    }
+
+    #[test]
+    fn a_row_of_a_two_dimensional_array_passes_as_a_one_dimensional_one() {
+        let src = "int row_sum(int row[], int w) {\n\
+                    \tint s = 0;\n\
+                    \tfor (int i = 0; i < w; i++) { s += row[i]; }\n\
+                    \treturn s;\n\
+                    }\n\
+                    void row_fill(int row[], int w, int v) {\n\
+                    \tfor (int i = 0; i < w; i++) { row[i] = v + i; }\n\
+                    }\n\
+                    int main(int y) {\n\
+                    \tint g[3][4];\n\
+                    \tfor (int r = 0; r < 3; r++) { row_fill(g[r], 4, r * 100); }\n\
+                    \treturn row_sum(g[y], 4);\n\
+                    }";
+        for y in 0i64..3 {
+            // row y is [100y, 100y+1, 100y+2, 100y+3].
+            assert_eq!(
+                run(src, &[Value::Int(y)]).unwrap(),
+                Some(Value::Int(400 * y + 6)),
+                "row {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plane_of_a_three_dimensional_array_passes_as_a_two_dimensional_one() {
+        let src = "int plane_sum(int p[][5], int rows) {\n\
+                    \tint s = 0;\n\
+                    \tfor (int y = 0; y < rows; y++) {\n\
+                    \t\tfor (int x = 0; x < 5; x++) { s += p[y][x]; }\n\
+                    \t}\n\
+                    \treturn s;\n\
+                    }\n\
+                    int main() {\n\
+                    \tint c[3][4][5];\n\
+                    \tfor (int a = 0; a < 3; a++) {\n\
+                    \t\tfor (int b = 0; b < 4; b++) {\n\
+                    \t\t\tfor (int d = 0; d < 5; d++) { c[a][b][d] = a * 100 + b * 10 + d; }\n\
+                    \t\t}\n\
+                    \t}\n\
+                    \treturn plane_sum(c[2], 4);\n\
+                    }";
+        // plane 2: sum over b in 0..4, d in 0..5 of 200 + 10b + d.
+        let expect: i64 = (0..4)
+            .flat_map(|b| (0..5).map(move |d| 200 + 10 * b + d))
+            .sum();
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(expect)));
+    }
+
+    #[test]
+    fn a_row_of_an_array_parameter_can_itself_be_passed_on() {
+        let src = "int row_sum(int row[], int w) {\n\
+                    \tint s = 0;\n\
+                    \tfor (int i = 0; i < w; i++) { s += row[i]; }\n\
+                    \treturn s;\n\
+                    }\n\
+                    int second_row(int g[][3]) { return row_sum(g[1], 3); }\n\
+                    int main() {\n\
+                    \tint m[2][3];\n\
+                    \tm[0][0] = 1; m[0][1] = 2; m[0][2] = 3;\n\
+                    \tm[1][0] = 10; m[1][1] = 20; m[1][2] = 30;\n\
+                    \treturn second_row(m);\n\
+                    }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(60)));
+    }
+
+    #[test]
+    fn unsigned_element_types_keep_their_wraparound_through_a_parameter() {
+        let src = "void dec(uint32_t a[], int i) { a[i] -= 1; }\n\
+                    uint32_t main() {\n\
+                    \tuint32_t arr[2];\n\
+                    \tarr[1] = 0;\n\
+                    \tdec(arr, 1);\n\
+                    \treturn arr[1];\n\
+                    }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(0xFFFF_FFFF)));
+    }
+
+    #[test]
+    fn two_parameters_may_alias_the_same_array() {
+        let src = "void shift(int dst[], int src[], int n) {\n\
+                    \tfor (int i = 0; i < n; i++) { dst[i] = src[i] + 1; }\n\
+                    }\n\
+                    int main() {\n\
+                    \tint a[4];\n\
+                    \ta[0] = 5; a[1] = 6; a[2] = 7; a[3] = 8;\n\
+                    \tshift(a, a, 4);\n\
+                    \treturn a[0] * 1000 + a[3];\n\
+                    }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(6 * 1000 + 9)));
+    }
+
+    #[test]
+    fn a_helper_with_its_own_array_and_an_array_parameter_doesnt_mix_them_up() {
+        let src = "int total(int a[], int n) {\n\
+                    \tint scratch[4];\n\
+                    \tfor (int i = 0; i < 4; i++) { scratch[i] = 100 * (i + 1); }\n\
+                    \tint s = 0;\n\
+                    \tfor (int i = 0; i < n; i++) { s += a[i] + scratch[i]; }\n\
+                    \treturn s;\n\
+                    }\n\
+                    int main() {\n\
+                    \tint mine[4];\n\
+                    \tfor (int i = 0; i < 4; i++) { mine[i] = i + 1; }\n\
+                    \treturn total(mine, 4);\n\
+                    }";
+        // (1+2+3+4) + (100+200+300+400).
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(1010)));
+    }
+
+    #[test]
+    fn the_same_helper_called_on_different_arrays_each_time_uses_the_right_one() {
+        let src = "int first(int a[]) { return a[0]; }\n\
+                    int main() {\n\
+                    \tint x[2]; int y[2]; int z[2];\n\
+                    \tx[0] = 1; y[0] = 20; z[0] = 300;\n\
+                    \treturn first(x) + first(y) * 2 + first(z) * 3;\n\
+                    }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(1 + 40 + 900)));
+    }
+
+    #[test]
+    fn an_array_parameters_first_dimension_has_no_compile_time_bounds_check() {
+        // `a[2]` as a parameter means nothing to C, so reaching past it
+        // isn't a compile error here either -- the callee has no idea how
+        // long the caller's array really is.
+        assert!(
+            compile("int f(int a[2]) { return a[5]; }\nint main() { int x[8]; return f(x); }")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_array_parameters_inner_dimensions_are_still_bounds_checked() {
+        assert!(is_compile_error(
+            "int f(int g[][4]) { return g[0][4]; }\nint main() { int m[2][4]; return f(m); }"
+        ));
+        assert!(compile(
+            "int f(int g[][4]) { return g[7][3]; }\nint main() { int m[8][4]; return f(m); }"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn passing_an_array_of_the_wrong_element_type_is_a_compile_error() {
+        assert!(is_compile_error(
+            "int f(int a[]) { return a[0]; }\nint main() { uint32_t x[2]; return f(x); }"
+        ));
+        assert!(is_compile_error(
+            "int f(uint64_t a[]) { return 0; }\nint main() { int64_t x[2]; return f(x); }"
+        ));
+    }
+
+    #[test]
+    fn passing_an_array_with_the_wrong_row_length_or_dimension_count_is_a_compile_error() {
+        // Row length 4 vs 5.
+        assert!(is_compile_error(
+            "int f(int g[][5]) { return 0; }\nint main() { int m[2][4]; return f(m); }"
+        ));
+        // A 2D array to a 1D parameter, and a 1D array to a 2D parameter.
+        assert!(is_compile_error(
+            "int f(int a[]) { return 0; }\nint main() { int m[2][4]; return f(m); }"
+        ));
+        assert!(is_compile_error(
+            "int f(int g[][4]) { return 0; }\nint main() { int a[8]; return f(a); }"
+        ));
+        // A row of a 3D array is 2D, not 1D.
+        assert!(is_compile_error(
+            "int f(int a[]) { return 0; }\nint main() { int c[2][3][4]; return f(c[1]); }"
+        ));
+    }
+
+    #[test]
+    fn passing_something_that_isnt_an_array_to_an_array_parameter_is_a_compile_error() {
+        for call in [
+            "f(5)",
+            "f(x)",
+            "f(x + 1)",
+            "f(g())",
+            "f(m[0][1])",
+            "f(nope)",
+        ] {
+            let src = format!(
+                "int f(int a[]) {{ return 0; }}\nint g() {{ return 1; }}\n\
+                 int main() {{ int x = 3; int m[2][2]; return {call}; }}"
+            );
+            assert!(is_compile_error(&src), "{call}");
+        }
+    }
+
+    #[test]
+    fn passing_an_array_where_a_scalar_is_expected_is_a_compile_error() {
+        assert!(is_compile_error(
+            "int f(int x) { return x; }\nint main() { int a[2]; return f(a); }"
+        ));
+        // ...and so is using an array's bare name as a value anywhere.
+        assert!(is_compile_error("int main() { int a[2]; return a; }"));
+        assert!(is_compile_error(
+            "int main() { int a[2]; int x = a; return x; }"
+        ));
+    }
+
+    #[test]
+    fn a_literal_out_of_bounds_row_passed_to_a_function_is_a_compile_error() {
+        assert!(is_compile_error(
+            "int f(int a[]) { return 0; }\nint main() { int m[3][4]; return f(m[3]); }"
+        ));
+        assert!(compile(
+            "int f(int a[]) { return 0; }\nint main() { int m[3][4]; return f(m[2]); }"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn the_entry_function_cant_take_an_array_parameter() {
+        assert!(is_compile_error("int main(int a[]) { return a[0]; }"));
+        assert!(is_compile_error("int main(int *a) { return a[0]; }"));
+        // ...but a helper can, as long as something else is the entry.
+        assert!(
+            compile("int h(int a[]) { return a[0]; }\nint main() { int x[1]; return h(x); }")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn wrong_argument_count_with_array_parameters_is_still_a_clean_error() {
+        assert!(is_compile_error(
+            "int f(int a[], int n) { return n; }\nint main() { int x[2]; return f(x); }"
+        ));
     }
 }

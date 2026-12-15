@@ -47,6 +47,19 @@ pub enum CType {
 }
 
 impl CType {
+    /// The C spelling of this type, for error messages (`uint32_t`, not
+    /// `UInt`).
+    pub fn c_name(self) -> &'static str {
+        match self {
+            Self::Int => "int",
+            Self::UInt => "uint32_t",
+            Self::Long => "int64_t",
+            Self::ULong => "uint64_t",
+            Self::Bool => "bool",
+            Self::Void => "void",
+        }
+    }
+
     /// Whether a value of this type is represented as [`gindema_vm::Value::Int`]
     /// at all. `false` only for [`CType::Void`] (which never has a value).
     pub const fn is_value_type(self) -> bool {
@@ -244,5 +257,15 @@ mod tests {
         assert!(CType::UInt.is_32_bit() && CType::UInt.is_unsigned());
         assert!(!CType::Long.is_32_bit() && !CType::Long.is_unsigned());
         assert!(!CType::ULong.is_32_bit() && CType::ULong.is_unsigned());
+    }
+
+    #[test]
+    fn c_name_spells_every_type_the_way_it_is_written_in_c() {
+        assert_eq!(CType::Int.c_name(), "int");
+        assert_eq!(CType::UInt.c_name(), "uint32_t");
+        assert_eq!(CType::Long.c_name(), "int64_t");
+        assert_eq!(CType::ULong.c_name(), "uint64_t");
+        assert_eq!(CType::Bool.c_name(), "bool");
+        assert_eq!(CType::Void.c_name(), "void");
     }
 }

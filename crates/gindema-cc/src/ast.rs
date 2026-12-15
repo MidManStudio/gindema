@@ -125,6 +125,12 @@ pub enum Expr {
     Index(Box<Expr>, Box<Expr>, usize),
     /// `lvalue = value`.
     Assign(Lvalue, Box<Expr>, usize),
+    /// `lvalue OP= value` (`+=`, `-=`, ... `>>=`). Its own node rather than
+    /// a parse-time rewrite into `lvalue = lvalue OP value`, because that
+    /// rewrite would evaluate `lvalue`'s subscript expressions *twice*:
+    /// in real C, `a[i = i + 1] += 5` evaluates the subscript once.
+    /// Codegen is what honors that (see `docs/gindema-cc.md`).
+    CompoundAssign(Lvalue, BinOp, Box<Expr>, usize),
     /// `name(args...)` -- a call to another function in the same
     /// compiled unit. No recursion (matches `gindema-vm`'s flat shared
     /// locals -- see `docs/gindema-vm.md`), enforced by codegen, not here.
@@ -143,6 +149,7 @@ impl Expr {
             | Self::Binary(_, _, _, line)
             | Self::Index(_, _, line)
             | Self::Assign(_, _, line)
+            | Self::CompoundAssign(_, _, _, line)
             | Self::Call(_, _, line) => *line,
         }
     }
@@ -265,10 +272,23 @@ impl Stmt {
 /// One function parameter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
-    /// The parameter's declared type.
+    /// The parameter's declared type -- for an array parameter, its
+    /// *element* type.
     pub ty: CType,
     /// The parameter's name.
     pub name: String,
+    /// `None` for an ordinary scalar parameter. `Some(inner)` for an
+    /// array parameter (`int a[]`, `int a[N]`, `int *a`, `int g[][16]`),
+    /// where `inner` is every dimension *after the first*, outermost
+    /// first -- empty for a one-dimensional array, `[16]` for
+    /// `int g[][16]`. The first dimension is deliberately absent: in
+    /// real C it isn't part of a parameter's type (`int a[10]` as a
+    /// parameter is just `int *a`), so even a written `a[10]` is accepted
+    /// and ignored, and codegen treats that dimension as unknown. The
+    /// others are required, since they fix the stride between rows.
+    /// What's passed at runtime is the array's heap base address, so the
+    /// callee reads and writes the *caller's* elements, as in C.
+    pub array_inner_dims: Option<Vec<u32>>,
 }
 
 /// A full function definition -- gindema-cc's top-level unit. There is no

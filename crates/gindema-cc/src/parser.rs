@@ -22,8 +22,9 @@
 //!   overwhelmingly common case of using either as a bare statement or a
 //!   `for` loop's step clause, where the produced value is discarded
 //!   anyway.
-//! - Compound assignment (`+=`, `-=`, ... `>>=`), desugared to
-//!   `lvalue = lvalue OP rhs`.
+//! - Compound assignment (`+=`, `-=`, ... `>>=`), parsed to its own
+//!   [`Expr::CompoundAssign`] node (not desugared to `lvalue = lvalue OP
+//!   rhs` -- that would evaluate a side-effecting subscript twice).
 //!
 //! **Also not supported, real omissions rather than flagged additions:**
 //! - A bare, anonymous nested `{ ... }` block as a statement in its own
@@ -171,10 +172,30 @@ fn parse_params(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Vec<P
     }
     loop {
         let line = line_at(tokens, eof_line);
+        // `const` (`const int *a`, `int const *a`, `int *const a`) is
+        // accepted and ignored, the same as on a function's own header.
+        skip_const(tokens);
         let ty = CType::parse(tokens)
             .ok_or_else(|| CcError::Parse(line, "expected a parameter type".to_string()))?;
-        let (name, _) = expect_ident(tokens, eof_line)?;
-        params.push(Param { ty, name });
+        skip_const(tokens);
+        let is_pointer = matches!(tokens.first(), Some((Token::Star, _)));
+        if is_pointer {
+            bump(tokens);
+            skip_const(tokens);
+            if matches!(tokens.first(), Some((Token::Star, _))) {
+                return Err(CcError::Parse(
+                    line_at(tokens, eof_line),
+                    "a pointer to a pointer parameter is not supported".to_string(),
+                ));
+            }
+        }
+        let (name, name_line) = expect_ident(tokens, eof_line)?;
+        let array_inner_dims = parse_param_array_suffix(tokens, eof_line, is_pointer, name_line)?;
+        params.push(Param {
+            ty,
+            name,
+            array_inner_dims,
+        });
         if matches!(tokens.first(), Some((Token::Comma, _))) {
             bump(tokens);
         } else {
@@ -182,6 +203,59 @@ fn parse_params(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Vec<P
         }
     }
     Ok(params)
+}
+
+/// Skips any run of `const` tokens (ignored throughout gindema-cc).
+fn skip_const(tokens: &mut &[(Token, usize)]) {
+    while matches!(tokens.first(), Some((Token::Const, _))) {
+        bump(tokens);
+    }
+}
+
+/// What follows a parameter's name: nothing (a scalar), or an array
+/// declarator. A leading `*` (`is_pointer`) makes it a one-dimensional
+/// array parameter by itself (`int *a` and `int a[]` are the same thing
+/// in C); `T a[]`, `T a[N]`, `T a[][D1][D2]` are arrays too. Returns the
+/// dimensions *after the first* (see [`Param::array_inner_dims`]): the
+/// first one's length, if written, is parsed and discarded, since C
+/// itself ignores it. Every later one must be a nonzero literal -- it's
+/// the stride between rows.
+fn parse_param_array_suffix(
+    tokens: &mut &[(Token, usize)],
+    eof_line: usize,
+    is_pointer: bool,
+    name_line: usize,
+) -> Result<Option<Vec<u32>>, CcError> {
+    if !matches!(tokens.first(), Some((Token::LBracket, _))) {
+        return Ok(if is_pointer { Some(Vec::new()) } else { None });
+    }
+    if is_pointer {
+        return Err(CcError::Parse(
+            name_line,
+            "an array of pointers (or pointer to an array) parameter is not supported".to_string(),
+        ));
+    }
+    bump(tokens); // the first '['
+    if !matches!(tokens.first(), Some((Token::RBracket, _))) {
+        // `a[N]`: legal, and the N means nothing to C either.
+        parse_dim_len(tokens, eof_line)?;
+    }
+    expect(tokens, &Token::RBracket, "']'", eof_line)?;
+    let mut inner = Vec::new();
+    while matches!(tokens.first(), Some((Token::LBracket, _))) {
+        let line = line_at(tokens, eof_line);
+        bump(tokens);
+        let len = parse_dim_len(tokens, eof_line)?;
+        if len == 0 {
+            return Err(CcError::Parse(
+                line,
+                "an array parameter's inner dimensions must be at least 1".to_string(),
+            ));
+        }
+        expect(tokens, &Token::RBracket, "']'", eof_line)?;
+        inner.push(len);
+    }
+    Ok(Some(inner))
 }
 
 fn parse_block(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Vec<Stmt>, CcError> {
@@ -297,28 +371,36 @@ fn parse_array_dims(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<V
     let mut dims = Vec::new();
     while matches!(tokens.first(), Some((Token::LBracket, _))) {
         bump(tokens);
-        let len = match tokens.first() {
-            Some((Token::IntLit(v), _)) if *v >= 0 && *v <= i64::from(u32::MAX) => *v as u32,
-            Some((t, l)) => {
-                return Err(CcError::Parse(
-                    *l,
-                    format!(
-                    "expected a fixed array length (a non-negative integer literal), found {t:?}"
-                ),
-                ))
-            }
-            None => {
-                return Err(CcError::Parse(
-                    eof_line,
-                    "expected a fixed array length, found end of input".to_string(),
-                ))
-            }
-        };
-        bump(tokens);
+        let len = parse_dim_len(tokens, eof_line)?;
         expect(tokens, &Token::RBracket, "']'", eof_line)?;
         dims.push(len);
     }
     Ok(dims)
+}
+
+/// One array dimension's length: a non-negative integer literal that
+/// fits in a `u32` (not a general constant expression). Consumes just the
+/// literal, not the brackets around it.
+fn parse_dim_len(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<u32, CcError> {
+    let len = match tokens.first() {
+        Some((Token::IntLit(v), _)) if *v >= 0 && *v <= i64::from(u32::MAX) => *v as u32,
+        Some((t, l)) => {
+            return Err(CcError::Parse(
+                *l,
+                format!(
+                    "expected a fixed array length (a non-negative integer literal), found {t:?}"
+                ),
+            ))
+        }
+        None => {
+            return Err(CcError::Parse(
+                eof_line,
+                "expected a fixed array length, found end of input".to_string(),
+            ))
+        }
+    };
+    bump(tokens);
+    Ok(len)
 }
 
 fn parse_if(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Stmt, CcError> {
@@ -414,8 +496,8 @@ fn compound_assign_op(t: &Token) -> Option<BinOp> {
 }
 
 /// `lvalue = value` (right-associative: `a = b = c` is `a = (b = c)`) or a
-/// compound form (`lvalue += value`, desugared to
-/// `lvalue = lvalue + value`). Parses the left side as an ordinary
+/// compound form (`lvalue += value`, kept as an [`Expr::CompoundAssign`]
+/// so codegen can evaluate the target's subscripts once). Parses the left side as an ordinary
 /// expression first (through the full precedence chain below, same as
 /// any other operand), then -- only if `=` or a compound-assign token
 /// immediately follows -- converts whatever that expression turned out to
@@ -437,11 +519,10 @@ fn parse_assignment(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<E
     }
     if let Some(op) = tokens.first().and_then(|(t, _)| compound_assign_op(t)) {
         let line = left.line();
-        let lvalue = expr_to_lvalue(left.clone(), line)?;
+        let lvalue = expr_to_lvalue(left, line)?;
         bump(tokens);
         let rhs = parse_assignment(tokens, eof_line)?;
-        let combined = Expr::Binary(op, Box::new(left), Box::new(rhs), line);
-        return Ok(Expr::Assign(lvalue, Box::new(combined), line));
+        return Ok(Expr::CompoundAssign(lvalue, op, Box::new(rhs), line));
     }
     Ok(left)
 }
@@ -788,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn assignment_is_right_associative_and_compound_assign_desugars() {
+    fn assignment_is_right_associative_and_compound_assign_is_its_own_node() {
         let funcs = parse("int f(int a, int b) { a = b = 5; return a; }").unwrap();
         assert_eq!(
             funcs[0].body[0],
@@ -806,14 +887,10 @@ mod tests {
         let funcs = parse("int f(int x) { x += 2; return x; }").unwrap();
         assert_eq!(
             funcs[0].body[0],
-            Stmt::Expr(Expr::Assign(
+            Stmt::Expr(Expr::CompoundAssign(
                 Lvalue::Ident("x".to_string()),
-                Box::new(Expr::Binary(
-                    BinOp::Add,
-                    Box::new(Expr::Ident("x".to_string(), 1)),
-                    Box::new(Expr::IntLit(2, 1)),
-                    1
-                )),
+                BinOp::Add,
+                Box::new(Expr::IntLit(2, 1)),
                 1
             ))
         );
@@ -1007,25 +1084,17 @@ mod tests {
     }
 
     #[test]
-    fn compound_assignment_to_an_array_element_desugars_the_same_way() {
+    fn compound_assignment_to_an_array_element_is_a_compound_assign_node() {
         let funcs = parse("int f() { int arr[5]; arr[0] += 3; return arr[0]; }").unwrap();
         assert_eq!(
             funcs[0].body[1],
-            Stmt::Expr(Expr::Assign(
+            Stmt::Expr(Expr::CompoundAssign(
                 Lvalue::Index(
                     Box::new(Expr::Ident("arr".to_string(), 1)),
                     Box::new(Expr::IntLit(0, 1)),
                 ),
-                Box::new(Expr::Binary(
-                    BinOp::Add,
-                    Box::new(Expr::Index(
-                        Box::new(Expr::Ident("arr".to_string(), 1)),
-                        Box::new(Expr::IntLit(0, 1)),
-                        1,
-                    )),
-                    Box::new(Expr::IntLit(3, 1)),
-                    1,
-                )),
+                BinOp::Add,
+                Box::new(Expr::IntLit(3, 1)),
                 1,
             ))
         );
@@ -1056,27 +1125,76 @@ mod tests {
     }
 
     #[test]
-    fn compound_assignment_to_a_two_dimensional_element_desugars_the_same_way() {
+    fn compound_assignment_to_a_two_dimensional_element_is_a_compound_assign_node() {
         let funcs = parse("int f() { int m[2][2]; m[1][0] += 3; return 0; }").unwrap();
         let target = Expr::Index(
             Box::new(Expr::Ident("m".to_string(), 1)),
             Box::new(Expr::IntLit(1, 1)),
             1,
         );
-        let read = Expr::Index(Box::new(target.clone()), Box::new(Expr::IntLit(0, 1)), 1);
         assert_eq!(
             funcs[0].body[1],
-            Stmt::Expr(Expr::Assign(
+            Stmt::Expr(Expr::CompoundAssign(
                 Lvalue::Index(Box::new(target), Box::new(Expr::IntLit(0, 1))),
-                Box::new(Expr::Binary(
-                    BinOp::Add,
-                    Box::new(read),
-                    Box::new(Expr::IntLit(3, 1)),
-                    1,
-                )),
+                BinOp::Add,
+                Box::new(Expr::IntLit(3, 1)),
                 1,
             ))
         );
+    }
+
+    #[test]
+    fn every_compound_operator_maps_to_its_binary_operator() {
+        for (tok, op) in [
+            ("+=", BinOp::Add),
+            ("-=", BinOp::Sub),
+            ("*=", BinOp::Mul),
+            ("/=", BinOp::Div),
+            ("%=", BinOp::Mod),
+            ("&=", BinOp::BitAnd),
+            ("|=", BinOp::BitOr),
+            ("^=", BinOp::BitXor),
+            ("<<=", BinOp::Shl),
+            (">>=", BinOp::Shr),
+        ] {
+            let funcs = parse(&format!("int f(int x) {{ x {tok} 2; return x; }}")).unwrap();
+            assert_eq!(
+                funcs[0].body[0],
+                Stmt::Expr(Expr::CompoundAssign(
+                    Lvalue::Ident("x".to_string()),
+                    op,
+                    Box::new(Expr::IntLit(2, 1)),
+                    1
+                )),
+                "{tok}"
+            );
+        }
+    }
+
+    #[test]
+    fn compound_assignment_is_right_associative_like_plain_assignment() {
+        // `a += b += 2` is `a += (b += 2)`.
+        let funcs = parse("int f(int a, int b) { a += b += 2; return a; }").unwrap();
+        assert_eq!(
+            funcs[0].body[0],
+            Stmt::Expr(Expr::CompoundAssign(
+                Lvalue::Ident("a".to_string()),
+                BinOp::Add,
+                Box::new(Expr::CompoundAssign(
+                    Lvalue::Ident("b".to_string()),
+                    BinOp::Add,
+                    Box::new(Expr::IntLit(2, 1)),
+                    1
+                )),
+                1
+            ))
+        );
+    }
+
+    #[test]
+    fn compound_assigning_to_a_non_lvalue_is_still_a_parse_error() {
+        let err = parse("int f() { 5 += 3; return 0; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(1, _)));
     }
 
     #[test]
@@ -1089,5 +1207,81 @@ mod tests {
     fn assigning_to_something_that_isnt_an_lvalue_is_a_parse_error() {
         let err = parse("int f() { 5 = 3; return 0; }").unwrap_err();
         assert!(matches!(err, CcError::Parse(1, _)));
+    }
+    // ---- array parameters ----
+
+    fn only_param(src: &str) -> Param {
+        let funcs = parse(src).unwrap();
+        assert_eq!(funcs[0].params.len(), 1, "{src}");
+        funcs[0].params[0].clone()
+    }
+
+    #[test]
+    fn a_scalar_parameter_has_no_array_shape() {
+        let p = only_param("int f(int x) { return x; }");
+        assert_eq!(p.array_inner_dims, None);
+    }
+
+    #[test]
+    fn every_one_dimensional_array_parameter_spelling_parses_the_same() {
+        for decl in [
+            "int a[]",
+            "int a[10]",
+            "int *a",
+            "const int *a",
+            "int const *a",
+            "int *const a",
+            "const int a[]",
+        ] {
+            let p = only_param(&format!("int f({decl}) {{ return 0; }}"));
+            assert_eq!(p.ty, CType::Int, "{decl}");
+            assert_eq!(p.name, "a", "{decl}");
+            assert_eq!(p.array_inner_dims, Some(vec![]), "{decl}");
+        }
+    }
+
+    #[test]
+    fn a_multi_dimensional_array_parameter_keeps_every_dimension_but_the_first() {
+        // The first length (written or not) means nothing to C, so it's
+        // dropped; the rest are the strides and are kept.
+        for (decl, inner) in [
+            ("int g[][16]", vec![16]),
+            ("int g[12][16]", vec![16]),
+            ("uint32_t g[][4][5]", vec![4, 5]),
+            ("const int g[2][3][4]", vec![3, 4]),
+        ] {
+            let p = only_param(&format!("int f({decl}) {{ return 0; }}"));
+            assert_eq!(p.array_inner_dims, Some(inner), "{decl}");
+        }
+        let p = only_param("int f(uint64_t g[][8]) { return 0; }");
+        assert_eq!(p.ty, CType::ULong);
+    }
+
+    #[test]
+    fn array_and_scalar_parameters_mix_in_one_list() {
+        let funcs = parse("void f(int n, int a[], uint32_t seed, int g[][4]) { }").unwrap();
+        let shapes: Vec<_> = funcs[0]
+            .params
+            .iter()
+            .map(|p| p.array_inner_dims.clone())
+            .collect();
+        assert_eq!(shapes, vec![None, Some(vec![]), None, Some(vec![4])]);
+    }
+
+    #[test]
+    fn unsupported_array_parameter_shapes_are_clean_parse_errors() {
+        for bad in [
+            "int **a",
+            "int *a[3]",
+            "int a[][0]",
+            "int a[][n]",
+            "int a[n]",
+            "int g[][2 + 2]",
+            "int a[",
+            "int a[]]",
+        ] {
+            let err = parse(&format!("int f({bad}) {{ return 0; }}")).unwrap_err();
+            assert!(matches!(err, CcError::Parse(_, _)), "{bad}: {err:?}");
+        }
     }
 }
