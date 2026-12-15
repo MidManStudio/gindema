@@ -38,9 +38,9 @@
 //!   `gindema-vm`'s own heap already has). Neither is a parser-level gap
 //!   specifically -- see `docs/gindema-cc.md`'s notes on arrays for the
 //!   fuller picture, which spans this file and `codegen.rs` together.
-//! - An array's length must be a literal integer (`arr[5]`), not a
-//!   general constant expression (`arr[2 + 3]`) -- `parse_decl_or_expr_stmt`
-//!   below is where that's enforced.
+//! - An array's length in *every* dimension must be a literal integer
+//!   (`arr[5]`, `grid[4][8]`), not a general constant expression
+//!   (`arr[2 + 3]`) -- `parse_array_dims` below is where that's enforced.
 
 use crate::ast::{BinOp, Expr, Function, Lvalue, Param, Stmt, UnOp};
 use crate::error::CcError;
@@ -243,7 +243,8 @@ fn parse_stmt(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Stmt, C
 }
 
 /// A variable declaration (`ty name [= init];`), an array declaration
-/// (`ty name[len];`), or an expression used as a statement (`expr;`) --
+/// (`ty name[len];`, `ty name[rows][cols];`, ...), or an expression used
+/// as a statement (`expr;`) --
 /// whichever the next tokens start. Shared by `parse_stmt`'s fallback and
 /// a `for` loop's own init clause (which can only ever be the first or
 /// third shape -- a `for` loop can't declare an array in its own init
@@ -258,29 +259,12 @@ fn parse_decl_or_expr_stmt(
         *tokens = probe;
         let (name, _) = expect_ident(tokens, eof_line)?;
         if matches!(tokens.first(), Some((Token::LBracket, _))) {
-            bump(tokens);
-            let len = match tokens.first() {
-                Some((Token::IntLit(v), _)) if *v >= 0 => *v as u32,
-                Some((t, l)) => {
-                    return Err(CcError::Parse(
-                        *l,
-                        format!("expected a fixed array length (a non-negative integer literal), found {t:?}"),
-                    ))
-                }
-                None => {
-                    return Err(CcError::Parse(
-                        eof_line,
-                        "expected a fixed array length, found end of input".to_string(),
-                    ))
-                }
-            };
-            bump(tokens);
-            expect(tokens, &Token::RBracket, "']'", eof_line)?;
+            let dims = parse_array_dims(tokens, eof_line)?;
             expect(tokens, &Token::Semi, "';'", eof_line)?;
             return Ok(Stmt::ArrayDecl {
                 elem_ty: ty,
                 name,
-                len,
+                dims,
                 line,
             });
         }
@@ -302,6 +286,39 @@ fn parse_decl_or_expr_stmt(
         expect(tokens, &Token::Semi, "';'", eof_line)?;
         Ok(Stmt::Expr(expr))
     }
+}
+
+/// One or more `[len]` suffixes after an array's name, outermost first --
+/// `[3][4]` is `vec![3, 4]`. Every `len` must be a non-negative integer
+/// literal (see the module doc comment); the caller has already
+/// confirmed the next token is a `[`, so this always returns at least one
+/// dimension.
+fn parse_array_dims(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Vec<u32>, CcError> {
+    let mut dims = Vec::new();
+    while matches!(tokens.first(), Some((Token::LBracket, _))) {
+        bump(tokens);
+        let len = match tokens.first() {
+            Some((Token::IntLit(v), _)) if *v >= 0 && *v <= i64::from(u32::MAX) => *v as u32,
+            Some((t, l)) => {
+                return Err(CcError::Parse(
+                    *l,
+                    format!(
+                    "expected a fixed array length (a non-negative integer literal), found {t:?}"
+                ),
+                ))
+            }
+            None => {
+                return Err(CcError::Parse(
+                    eof_line,
+                    "expected a fixed array length, found end of input".to_string(),
+                ))
+            }
+        };
+        bump(tokens);
+        expect(tokens, &Token::RBracket, "']'", eof_line)?;
+        dims.push(len);
+    }
+    Ok(dims)
 }
 
 fn parse_if(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Stmt, CcError> {
@@ -432,8 +449,8 @@ fn parse_assignment(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<E
 /// Converts an already-parsed [`Expr`] into an [`Lvalue`], for whichever
 /// expression shapes are actually valid assignment targets -- a bare
 /// identifier, or `base[index]` (`base` itself unrestricted in shape
-/// here; see the module doc comment on why codegen is what further
-/// requires it to resolve to a plain declared array). Anything else
+/// here; codegen is what further requires the whole chain of subscripts
+/// to bottom out at a declared array). Anything else
 /// (`5 = x`, `(a + b) = x`, `f() = x`) is a clean parse error.
 fn expr_to_lvalue(expr: Expr, line: usize) -> Result<Lvalue, CcError> {
     match expr {
@@ -559,8 +576,8 @@ fn parse_prefix_incr_decr(
 
 /// A primary expression, then as many `[index]` subscripts as follow
 /// (chaining lets `matrix[i][j]` parse structurally as
-/// `Index(Index(matrix, i), j)` -- see the module doc comment on why
-/// codegen doesn't yet resolve more than one level of that), then
+/// `Index(Index(matrix, i), j)`; codegen is what flattens a complete
+/// chain into one row-major offset), then
 /// `++`/`--` if what's left directly after all of those is a bare
 /// identifier (see the module doc comment on why `++`/`--` stays
 /// restricted to that one shape for now, not extended to an array
@@ -912,10 +929,54 @@ mod tests {
             Stmt::ArrayDecl {
                 elem_ty: CType::Int,
                 name: "arr".to_string(),
-                len: 5,
+                dims: vec![5],
                 line: 1,
             }
         );
+    }
+
+    #[test]
+    fn a_two_dimensional_array_declaration_parses_with_every_dimension_in_order() {
+        let funcs = parse("int f() { int m[3][4]; return 0; }").unwrap();
+        assert_eq!(
+            funcs[0].body[0],
+            Stmt::ArrayDecl {
+                elem_ty: CType::Int,
+                name: "m".to_string(),
+                dims: vec![3, 4],
+                line: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_three_dimensional_array_declaration_parses_too() {
+        let funcs = parse("uint32_t f() { uint32_t c[2][3][4]; return 0; }").unwrap();
+        assert_eq!(
+            funcs[0].body[0],
+            Stmt::ArrayDecl {
+                elem_ty: CType::UInt,
+                name: "c".to_string(),
+                dims: vec![2, 3, 4],
+                line: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn every_dimension_must_be_a_literal_not_just_the_first() {
+        let err = parse("int f() { int m[3][2 + 2]; return 0; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(1, _)));
+        // A missing second length (`m[3][]`) is an error too, not a
+        // silently-accepted incomplete type.
+        let err = parse("int f() { int m[3][]; return 0; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(1, _)));
+    }
+
+    #[test]
+    fn a_dimension_too_big_for_u32_is_a_parse_error_not_a_silent_truncation() {
+        let err = parse("int f() { int m[4294967296]; return 0; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(1, _)));
     }
 
     #[test]
@@ -971,10 +1032,11 @@ mod tests {
     }
 
     #[test]
-    fn nested_indexing_parses_structurally_even_though_codegen_wont_resolve_it() {
-        // matrix[i][j] parses as Index(Index(matrix, i), j) -- see the
-        // module doc comment on why the parser doesn't restrict this
-        // itself even though only one level is actually usable yet.
+    fn nested_indexing_parses_structurally() {
+        // matrix[i][j] parses as Index(Index(matrix, i), j) -- the
+        // parser itself doesn't know how many dimensions `m` was
+        // declared with (it's `m[1]` here, deliberately mismatched with
+        // the two subscripts); checking that is codegen's job.
         let funcs = parse("int f(int i, int j) { int m[1]; return m[i][j]; }").unwrap();
         assert_eq!(
             funcs[0].body[1],
@@ -990,6 +1052,30 @@ mod tests {
                 )),
                 1
             )
+        );
+    }
+
+    #[test]
+    fn compound_assignment_to_a_two_dimensional_element_desugars_the_same_way() {
+        let funcs = parse("int f() { int m[2][2]; m[1][0] += 3; return 0; }").unwrap();
+        let target = Expr::Index(
+            Box::new(Expr::Ident("m".to_string(), 1)),
+            Box::new(Expr::IntLit(1, 1)),
+            1,
+        );
+        let read = Expr::Index(Box::new(target.clone()), Box::new(Expr::IntLit(0, 1)), 1);
+        assert_eq!(
+            funcs[0].body[1],
+            Stmt::Expr(Expr::Assign(
+                Lvalue::Index(Box::new(target), Box::new(Expr::IntLit(0, 1))),
+                Box::new(Expr::Binary(
+                    BinOp::Add,
+                    Box::new(read),
+                    Box::new(Expr::IntLit(3, 1)),
+                    1,
+                )),
+                1,
+            ))
         );
     }
 

@@ -20,11 +20,13 @@ system, not in `gindema-vm`. Control flow: `if`/`else`, `while`, `for`,
 `return`, `break`, `continue` -- standard C semantics. `static`/`inline`/
 `const` are accepted and silently ignored so real function signatures
 tokenize even before the rest of the pipeline understands them.
-Single-dimension, fixed-length arrays of any scalar type (`int arr[10];`)
-exist too, backed by `gindema-vm`'s global heap -- the planned *second*
-increment after the scalar pipeline was proven end-to-end, since
-`dungeon_generator.c`'s whole point is grid arrays, now built and verified
-(see `codegen.rs`'s section below, and `parser.rs`'s for the syntax side).
+Fixed-size arrays of any scalar type and any number of dimensions
+(`int arr[10];`, `int grid[12][16];`) exist too, backed by `gindema-vm`'s
+global heap and laid out row-major like real C's own flat memory -- the
+planned *second* increment after the scalar pipeline was proven
+end-to-end, since `dungeon_generator.c`'s whole point is grid arrays, now
+built and verified (see `codegen.rs`'s section below, and `parser.rs`'s for
+the syntax side).
 Functions can call each other too (see `codegen.rs`'s section on
 `compile_program`), with one real restriction: a function can only call
 one already fully compiled before it in the source (no forward calls, no
@@ -34,40 +36,31 @@ recursion).
 can't yet be passed as a function parameter or returned from one --
 exactly the pointer/array-decay machinery real C needs for that, which
 hasn't been built -- so for now an array is confined to the single
-function that declares it. Multi-dimensional array *syntax*
-(`matrix[i][j]`) parses, structurally, but codegen only resolves one level
-of indexing so far; see codegen.rs's section for the rest of what's not
-yet supported there (bounds checking, initializer lists, `++`/`--` on an
-element, a non-literal array length).
+function that declares it. For the same reason, indexing just a *row* of a
+multi-dimensional array (`grid[y]` on `int grid[H][W]` -- a pointer to the
+row, in real C) is a compile error; only a complete subscript chain
+(`grid[y][x]`) is supported. See codegen.rs's section for the rest of
+what's not yet supported there (general bounds checking, initializer
+lists, `++`/`--` on an element, a non-literal array length, and compound
+assignment's single-evaluation of its target).
 
-**Pipeline status:** only the lexer exists. No AST, parser, type checker,
-or codegen yet.
+**Pipeline status:** complete end-to-end for the scope above -- source
+string, `tokenize` (lexer.rs), `parse` (parser.rs), `compile_program`
+(codegen.rs), a runnable `gindema_vm::Program`. `codegen::compile(source)`
+does all three in one call.
 
-**Known open design problems for codegen (not implemented or tested yet):**
-1. *Boolean coercion.* C treats any nonzero scalar as true in a condition;
-   `gindema-vm`'s `JumpIfFalse` requires an actual `Value::Bool` and errors
-   (`TypeMismatch`) on a plain `Int`. Codegen must insert an explicit
-   `!= 0` whenever a condition isn't already naturally bool-producing
-   (comparisons, `&&`, `||`, `!`).
-2. *Unsigned comparison.* `gindema-vm` has no unsigned `Lt`/`Gt`. Planned
-   fix: `a <u b == (a XOR 0x8000000000000000) <s (b XOR 0x8000000000000000)`
-   (signed comparison on both operands' top bit flipped) -- a standard,
-   mathematically correct bit trick, but unverified in this project. Needs
-   isolated `ProgramBuilder` test cases against real `u64` comparisons
-   (0, `u64::MAX`, values differing only in the top bit) before codegen
-   trusts it.
-3. *Multi-function slot allocation.* `gindema-vm`'s locals are one flat
-   array shared by every function (no recursion, so no stack frames).
-   Codegen must statically bump-allocate each compiled function its own
-   non-overlapping slot range (simple, since compile order is fixed and
-   there's no recursion to worry about), and hard-error if the total
-   across a compiled unit exceeds `u8::MAX` (255) rather than wrapping.
+**The three design problems identified while scoping codegen** -- boolean
+coercion, unsigned comparison, and multi-function slot allocation -- **are
+all resolved**; `codegen.rs`'s section below summarizes each, and that
+file's own module doc comment has the full detail.
 
-**Verification standard**, once an end-to-end pipeline exists: compile a
-handful of real small functions through both `gcc` (compiled and run
+**Verification standard**, held to for every increment since the first:
+compile real small functions through both `gcc` (compiled and run
 natively) and gindema-cc (compiled and run through `gindema-vm`), across
-many real input values, and confirm identical outputs -- the same standard
-`floor_quality_gate.gvasm` and `pcg32_fill.gasm` were held to.
+many real input values, and confirm identical outputs -- the same
+standard `floor_quality_gate.gvasm` and `pcg32_fill.gasm` were held to.
+Results for each increment are recorded at the end of `codegen.rs`'s
+section.
 
 ## lib.rs
 
@@ -194,9 +187,12 @@ as it was before arrays existed. `Lvalue` itself is new too -- what
 `Lvalue::Ident(String)` or `Lvalue::Index(Box<Expr>, Box<Expr>)`.
 `Expr::Index`'s own `base` is unrestricted in shape at this layer (so
 `matrix[i][j]` parses structurally as `Index(Index(matrix, i), j)`, a
-nested `Expr::Index`) -- it's `codegen.rs` that requires `base` to
-resolve to a plain, declared array with no further nesting, not a
-restriction this file imposes on itself.
+nested `Expr::Index`) -- it's `codegen.rs` that requires the whole chain of
+subscripts to bottom out at a declared array and to supply exactly one
+index per declared dimension, not a restriction this file imposes on
+itself. `Stmt::ArrayDecl` carries `dims: Vec<u32>` -- every dimension's
+declared length, outermost first (`int m[3][4]` is `[3, 4]`), never empty --
+rather than a single `len`.
 
 No `Stmt::Block` variant: everywhere a brace-delimited block can appear
 (a function body, an `if`/`while`/`for` body), it's just a plain
@@ -236,11 +232,15 @@ statement: `CType::parse` cleanly recognizes exactly the tokens that
 start a type (see `types.rs`), so `parse_decl_or_expr_stmt` tries a type
 parse on a cloned slice first and only commits to it on success,
 with no backtracking needed either way. The same function is also where
-an array declaration (`ty name[len];`) branches off from an ordinary
-variable declaration, once a `[` follows the name -- `len` must be a
-plain integer literal (or a literal negated by one leading `-`), not a
-general constant expression (`arr[2 + 3]` doesn't parse), and there's no
-initializer-list syntax (`= { ... }`) for an array at all yet.
+an array declaration (`ty name[len];`, `ty name[rows][cols];`, and so on
+for any number of dimensions) branches off from an ordinary variable
+declaration, once a `[` follows the name, into `parse_array_dims`, which
+reads every `[len]` suffix that follows. Each `len` must be a plain
+non-negative integer literal that fits in a `u32` (a negative one, or one
+too big, is a parse error rather than a silent truncation), not a general
+constant expression (`arr[2 + 3]` doesn't parse, in *any* dimension, and
+neither does an empty `m[3][]`), and there's no initializer-list syntax
+(`= { ... }`) for an array at all yet.
 
 **Assignment targets, generalized for arrays.** `parse_assignment` no
 longer special-cases "an identifier immediately followed by `=`" as its
@@ -258,8 +258,9 @@ bare identifier or an `Expr::Index`, and rejects anything else (`5 = x`,
 **Indexing itself is parsed at postfix precedence**, same level as a
 function call or `++`/`--`, in a loop that keeps consuming `[...]` for as
 long as one follows -- this is what lets `matrix[i][j]` parse at all
-(each bracket wraps the previous result in another `Expr::Index`), even
-though codegen only resolves one level of it so far.
+(each bracket wraps the previous result in another `Expr::Index`);
+codegen is what then flattens a complete chain of them into one row-major
+offset.
 
 **Verified (this sandbox):** 60/60 tests across lexer+types+parser (was
 34, +26 across the multi-function and arrays follow-ups); build/clippy/
@@ -351,8 +352,8 @@ original multi-function design notes) enforced by erroring in
 - **Arrays** (`Stmt::ArrayDecl`, `Expr::Index`, `Lvalue::Index`): backed
   by `gindema-vm`'s global heap (`LoadHeap`/`StoreHeap`), the one
   addressable, indexable storage this VM has. `compile_array_decl`
-  reserves `len` consecutive heap addresses for the array's elements
-  (already zero-filled, the heap's own default -- no initializer-list
+  reserves the product of every dimension's length as consecutive heap
+  addresses for the array's elements (already zero-filled, the heap's own default -- no initializer-list
   syntax exists to override that yet) plus one ordinary local slot
   holding that region's *base address*; the array's name always resolves
   to that address from here on (`ArrayInfo`), the same way a real C array
@@ -363,12 +364,38 @@ original multi-function design notes) enforced by erroring in
   scalar case already used, just with the duplicate sitting below a
   multi-instruction address computation instead of a single
   `store_local`), load the base address, compile `i`, add, `StoreHeap`.
-  `Expr::Index`'s `base` is required to resolve to a plain, already-
-  declared array (`Codegen::resolve_array`) -- a further-nested `Index`
-  (`matrix[i][j]`'s outer index) is a clean "multi-dimensional array
-  indexing is not yet supported" error, not a silent misread, even though
-  the AST and parser both already represent and accept that shape
-  structurally.
+  `Codegen::resolve_element` walks an `Expr::Index` chain down to its
+  root identifier, collecting every subscript along the way, and requires
+  that root to be a declared array and the subscript count to equal its
+  declared dimension count (see **Multi-dimensional arrays** below).
+  - **Multi-dimensional arrays** (`int grid[H][W];`, any number of
+    dimensions): stored row-major, exactly like real C's flat layout --
+    `grid[y][x]` is heap cell `base + y * W + x`. `ArrayInfo` carries
+    `dims` (outermost first); `compile_array_decl` reserves their product
+    with `checked_mul`, so e.g. `int m[65536][65536]` is a clean
+    "overflows the heap's address space" error rather than a wrapped size.
+    The address computation (`emit_element_address`) is Horner form,
+    `(i0 * d1 + i1) * d2 + i2 ...`, one `MulWrap`+`AddWrap` pair per
+    dimension after the first and then `+ base` -- so a 1D array emits the
+    exact instruction sequence it always did, and each extra dimension
+    costs one `LoadConst` (that dimension's length), one `MulWrap` and one
+    `AddWrap`. Compile-time literal-subscript bounds checks run **per
+    dimension, against that dimension's own declared length**
+    (`check_element_bounds`): `m[0][4]` on `int m[3][4]` is a compile error
+    even though its flat offset (4) would still land inside the array,
+    because it names a column that doesn't exist. Non-literal subscripts
+    stay unchecked, same as 1D -- and since the whole array is one flat
+    region, an out-of-range *column* silently aliases into the next row,
+    exactly as real C's does.
+  - **A partial subscript is a compile error, not a scalar read**: `m[1]`
+    on a 2D array names a whole row, which real C decays to a pointer to
+    that row's first element. gindema-cc has no pointer type, so it's
+    rejected with a clean error (as a read or as an assignment target), as
+    is indexing with *more* subscripts than the array has dimensions, or
+    indexing something that isn't a declared array at all (a call result,
+    say). Passing a multi-dimensional array, or a row of one, to another
+    function is blocked by the same missing pointer machinery as passing
+    a 1D array is.
   - **Heap addresses are a single global resource, not per-function,
     unlike locals**: one `next_heap_slot` counter is threaded across
     every function's compilation the same way `next_slot` already is,
@@ -399,7 +426,14 @@ block ends); mixed-type arithmetic promotion (a binary op's type is
 whichever operand's type is known, with no modeling of C's real
 usual-arithmetic-conversion rules between two *different* known types);
 `++`/`--` on an array element; an array initializer list; a
-non-literal array length.
+non-literal array length; and **single evaluation of a compound
+assignment's target**: `lvalue OP= rhs` is desugared by the *parser* to
+`lvalue = lvalue OP rhs`, which evaluates `lvalue`'s subscript
+expressions twice. That's invisible unless a subscript has a side effect,
+but then it diverges from real C: `a[i = i + 1] += 5` leaves `i == 2`
+here and `i == 1` under gcc (verified against gcc 13.3.0, for 1D and 2D
+arrays alike). Fixing it properly needs the AST to carry compound
+assignment as its own node instead of desugaring it away.
 
 **Verified (this sandbox):** 49/49 tests (lexer+types+parser+codegen
 combined: 34 + 15 new), covering simple arithmetic, `if`/`else` chains
@@ -466,3 +500,38 @@ motivation needs under today's single-level-indexing limit), filled with
 `(x + y) % 7` and counted against a target value -- across 5 inputs
 including non-square grids. All 9 cases identical between gcc-compiled-
 native and gindema-cc-compiled-through-gindema-vm.
+
+**Verified (this sandbox), multi-dimensional arrays addition:** 85/85
+gindema-cc tests (up from 67): 5 new parser tests (a 2D declaration, a 3D
+one, every dimension having to be a literal -- including an empty `[]` --
+a dimension too big for `u32` being an error, and compound assignment to a
+2D element desugaring the same way) and 13 new codegen tests (a 2D array
+filled and read back by row and column; row-major layout confirmed by
+aliasing a column one past the row's end through a runtime index; a 3D
+array; compound assignment and assignment-as-an-expression on a 2D
+element; subscripts that are themselves expressions including other array
+reads; a `uint32_t` 2D array wrapping through the same truncation a scalar
+gets; 2D arrays in a helper, in the entry, and side by side not colliding;
+a literal out-of-bounds subscript caught against *its own* dimension in
+all four directions; too few subscripts, too many subscripts, indexing a
+call result, and a total size overflowing `u32`, each as a clean compile
+error). Two existing tests were retargeted rather than kept as-is: the parser
+test formerly named "nested indexing parses structurally even though
+codegen won't resolve it" is now just `nested_indexing_parses_structurally`
+(that caveat is no longer true), and the codegen test asserting that
+`m[0][0]` on a 1D array is an error is now named for what it actually
+checks, the too-many-subscripts case. The new tests were mutation-
+checked: deliberately corrupting the per-dimension stride (off by one, and
+dropped entirely) makes 8 and 4 of them fail respectively. Full workspace
+fmt / clippy `-D warnings` / test sweep clean.
+
+**Real cross-check against gcc 13.3.0, multi-dimensional arrays addition:**
+48/48 identical between gcc-compiled-native and gindema-cc-compiled-through-
+gindema-vm, across five programs -- a 12x16 cave-generating cellular
+automaton ping-ponging between two 2D grids (24 inputs: 6 seeds x 4 round
+counts), a 3x4x5 array with signed `%` on negative operands (6 inputs), a
+4x4 `uint32_t` matrix multiply relying on unsigned wraparound (6 inputs), a
+3x3 `uint64_t` fill-and-transpose (6 inputs, including `i64::MAX` and `-1`
+as the seed's bit pattern), and two functions each with their own 2D array
+(6 inputs). The same harness reports failures against a deliberately broken
+stride, so a pass here isn't vacuous.

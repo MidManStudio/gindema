@@ -306,11 +306,17 @@ struct FunctionInfo {
 /// base address, as a plain `Int`) the array's *name* actually resolves
 /// to -- the same way a real C array decays to the address of its first
 /// element wherever it's used. See [`Codegen::compile_array_decl`].
-#[derive(Debug, Clone, Copy)]
+///
+/// `dims` is the declared length of each dimension, outermost first
+/// (`int m[3][4]` is `[3, 4]`; a 1D array is a one-element list). The
+/// elements are stored row-major, exactly like real C's own flat memory
+/// layout for a multi-dimensional array: `m[y][x]` lives at
+/// `base + y * 4 + x`. See [`Codegen::emit_element_address`].
+#[derive(Debug, Clone)]
 struct ArrayInfo {
     base_addr_slot: u8,
     elem_ty: CType,
-    len: u32,
+    dims: Vec<u32>,
 }
 
 struct Codegen<'a> {
@@ -404,25 +410,97 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    /// Resolves `base` to a declared array's layout. Codegen's one-level
-    /// restriction on [`Expr::Index`]/[`Lvalue::Index`] lives here: `base`
-    /// must be a bare identifier naming a declared array, not a
-    /// further-nested index expression (`matrix[i][j]`'s outer index has
-    /// `matrix[i]`, an `Expr::Index`, as *its* base -- that's the shape
-    /// this rejects) or anything else. See the module doc comment and
-    /// `docs/gindema-cc.md`.
-    fn resolve_array(&self, base: &Expr) -> Result<ArrayInfo, CcError> {
-        match base {
-            Expr::Ident(name, line) => {
-                self.arrays.get(name).copied().ok_or_else(|| {
-                    CcError::Parse(*line, format!("'{name}' is not a declared array"))
-                })
+    /// Resolves the array element `base[index]` (the shape both
+    /// [`Expr::Index`] and [`Lvalue::Index`] carry) to the declared
+    /// array's layout plus every subscript, outermost first. `base` is
+    /// walked down through however many nested [`Expr::Index`] layers it
+    /// has (`matrix[i][j]` is `Index(Index(matrix, i), j)`, so for that
+    /// outer subscript `base` is `matrix[i]` and `index` is `j`) until it
+    /// bottoms out at a bare identifier naming a declared array.
+    ///
+    /// The number of subscripts must equal the array's declared
+    /// dimension count. Fewer (`m[i]` on a 2D array) would name a whole
+    /// *row* -- in real C that decays to a pointer to the row's first
+    /// element, and gindema-cc has no pointer type at all yet, so it's a
+    /// clean compile error rather than a silently-wrong scalar read.
+    /// More (`arr[i][j]` on a 1D array) is an error in real C too.
+    fn resolve_element<'e>(
+        &self,
+        base: &'e Expr,
+        index: &'e Expr,
+    ) -> Result<(ArrayInfo, Vec<&'e Expr>), CcError> {
+        let mut indices = vec![index];
+        let mut root = base;
+        while let Expr::Index(inner_base, inner_index, _) = root {
+            indices.push(inner_index.as_ref());
+            root = inner_base.as_ref();
+        }
+        indices.reverse();
+        let (name, name_line) = match root {
+            Expr::Ident(name, line) => (name, *line),
+            other => {
+                return Err(CcError::Parse(
+                    other.line(),
+                    "only a declared array variable can be indexed".to_string(),
+                ))
             }
-            other => Err(CcError::Parse(
-                other.line(),
-                "multi-dimensional array indexing is not yet supported by codegen".to_string(),
+        };
+        let info = self.arrays.get(name).cloned().ok_or_else(|| {
+            CcError::Parse(name_line, format!("'{name}' is not a declared array"))
+        })?;
+        let (declared, given) = (info.dims.len(), indices.len());
+        match given.cmp(&declared) {
+            std::cmp::Ordering::Equal => Ok((info, indices)),
+            std::cmp::Ordering::Less => Err(CcError::Parse(
+                name_line,
+                format!(
+                    "array '{name}' has {declared} dimensions but is indexed with only {given}; \
+                     indexing a row of a multi-dimensional array (a pointer, in real C) is not \
+                     supported yet"
+                ),
+            )),
+            std::cmp::Ordering::Greater => Err(CcError::Parse(
+                name_line,
+                format!(
+                    "array '{name}' has {declared} dimension(s) but is indexed with {given} \
+                     subscripts"
+                ),
             )),
         }
+    }
+
+    /// Runs [`Codegen::check_literal_index_bounds`] on every subscript
+    /// against *its own* dimension's declared length (so `m[0][4]` on an
+    /// `int m[3][4]` is caught even though `0 * 4 + 4` would still be a
+    /// valid flat offset -- it names a column that doesn't exist, which
+    /// is out of bounds in real C too, just silently aliasing the next
+    /// row there instead of erroring).
+    fn check_element_bounds(info: &ArrayInfo, indices: &[&Expr]) -> Result<(), CcError> {
+        for (index, &dim) in indices.iter().zip(&info.dims) {
+            Self::check_literal_index_bounds(index, dim)?;
+        }
+        Ok(())
+    }
+
+    /// Leaves the heap address of `info`'s element at `indices` on the
+    /// stack: `base + offset`, where `offset` is the row-major flat
+    /// offset in Horner form -- `(i0 * d1 + i1) * d2 + i2` and so on, one
+    /// multiply-add per dimension after the first. For a 1D array that's
+    /// just `base + i0`, the exact instruction sequence single-dimension
+    /// arrays always emitted. All arithmetic is wrapping (`AddWrap` /
+    /// `MulWrap`), matching how the 1D path already treated addresses.
+    fn emit_element_address(&mut self, info: &ArrayInfo, indices: &[&Expr]) -> Result<(), CcError> {
+        self.builder.load_local(info.base_addr_slot);
+        self.compile_expr(indices[0])?;
+        for (&index, &dim) in indices.iter().zip(&info.dims).skip(1) {
+            let dim_const = self.const_index(Value::Int(i64::from(dim)), index.line())?;
+            self.builder.load_const(dim_const);
+            self.builder.mul_wrap();
+            self.compile_expr(index)?;
+            self.builder.add_wrap();
+        }
+        self.builder.add_wrap();
+        Ok(())
     }
 
     /// Halts the whole program if this is the entry function, or returns
@@ -455,19 +533,20 @@ impl<'a> Codegen<'a> {
         Ok(slot)
     }
 
-    /// `elem_ty name[len];`. Reserves `len` consecutive addresses in
+    /// `elem_ty name[d0][d1]...;`. Reserves the product of every
+    /// dimension's length (`d0 * d1 * ...`) as consecutive addresses in
     /// `gindema-vm`'s global heap for the array's elements -- already
     /// zero-filled, the heap's own default for every address, so there's
     /// no explicit initialization loop to emit here, only to declare the
     /// region exists -- plus one ordinary local slot holding that
     /// region's base address. `name` itself always resolves to that
     /// address from here on (see [`ArrayInfo`]'s own doc comment and
-    /// [`Codegen::resolve_array`]), the same way a real C array decays to
+    /// [`Codegen::resolve_element`]), the same way a real C array decays to
     /// the address of its first element wherever it's used, not to any
     /// element's value directly.
     ///
-    /// No bounds checking against `len` happens anywhere in this file --
-    /// `Expr::Index`/`Lvalue::Index`'s only runtime check is
+    /// No runtime bounds checking against `dims` happens anywhere in this
+    /// file -- `Expr::Index`/`Lvalue::Index`'s only runtime check is
     /// `gindema-vm`'s own global-heap-range one (`0..heap_size`, covering
     /// every array in the whole compiled unit at once, not each one's own
     /// declared length). An index past one array's own end can silently
@@ -479,16 +558,24 @@ impl<'a> Codegen<'a> {
         &mut self,
         elem_ty: CType,
         name: &str,
-        len: u32,
+        dims: &[u32],
         line: usize,
     ) -> Result<(), CcError> {
-        let base = self.next_heap_slot;
-        self.next_heap_slot = self.next_heap_slot.checked_add(len).ok_or_else(|| {
+        let overflow = || {
             CcError::Parse(
                 line,
                 format!("array '{name}' overflows the heap's address space"),
             )
-        })?;
+        };
+        let total = dims
+            .iter()
+            .try_fold(1u32, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(overflow)?;
+        let base = self.next_heap_slot;
+        self.next_heap_slot = self
+            .next_heap_slot
+            .checked_add(total)
+            .ok_or_else(overflow)?;
         let addr_slot = self.alloc_slot(line)?;
         let base_const = self.const_index(Value::Int(i64::from(base)), line)?;
         self.builder.load_const(base_const);
@@ -498,7 +585,7 @@ impl<'a> Codegen<'a> {
             ArrayInfo {
                 base_addr_slot: addr_slot,
                 elem_ty,
-                len,
+                dims: dims.to_vec(),
             },
         );
         Ok(())
@@ -656,9 +743,9 @@ impl<'a> Codegen<'a> {
             Stmt::ArrayDecl {
                 elem_ty,
                 name,
-                len,
+                dims,
                 line,
-            } => self.compile_array_decl(*elem_ty, name, *len, *line),
+            } => self.compile_array_decl(*elem_ty, name, dims, *line),
             Stmt::If {
                 cond,
                 then_branch,
@@ -783,10 +870,10 @@ impl<'a> Codegen<'a> {
             Expr::IntLit(..) => Ok(None),
             Expr::BoolLit(..) => Ok(Some(CType::Bool)),
             Expr::Ident(name, line) => Ok(Some(self.lookup(name, *line)?.1)),
-            Expr::Index(base, _, _) => Ok(Some(self.resolve_array(base)?.elem_ty)),
+            Expr::Index(base, index, _) => Ok(Some(self.resolve_element(base, index)?.0.elem_ty)),
             Expr::Assign(Lvalue::Ident(name), _, line) => Ok(Some(self.lookup(name, *line)?.1)),
-            Expr::Assign(Lvalue::Index(base, _), _, _) => {
-                Ok(Some(self.resolve_array(base)?.elem_ty))
+            Expr::Assign(Lvalue::Index(base, index), _, _) => {
+                Ok(Some(self.resolve_element(base, index)?.0.elem_ty))
             }
             Expr::Unary(UnOp::Not, _, _) => Ok(Some(CType::Bool)),
             Expr::Unary(UnOp::Neg | UnOp::BitNot, inner, _) => self.infer_type(inner),
@@ -841,11 +928,9 @@ impl<'a> Codegen<'a> {
             Expr::Unary(op, inner, line) => self.compile_unary(*op, inner, *line),
             Expr::Binary(op, l, r, line) => self.compile_binary(*op, l, r, *line),
             Expr::Index(base, index, _) => {
-                let info = self.resolve_array(base)?;
-                Self::check_literal_index_bounds(index, info.len)?;
-                self.builder.load_local(info.base_addr_slot);
-                self.compile_expr(index)?;
-                self.builder.add_wrap();
+                let (info, indices) = self.resolve_element(base, index)?;
+                Self::check_element_bounds(&info, &indices)?;
+                self.emit_element_address(&info, &indices)?;
                 self.builder.load_heap();
                 Ok(())
             }
@@ -861,8 +946,8 @@ impl<'a> Codegen<'a> {
             }
             Expr::Assign(Lvalue::Index(base, index), value, line) => {
                 let _ = line;
-                let info = self.resolve_array(base)?;
-                Self::check_literal_index_bounds(index, info.len)?;
+                let (info, indices) = self.resolve_element(base, index)?;
+                Self::check_element_bounds(&info, &indices)?;
                 self.compile_expr_as(value, info.elem_ty)?;
                 // Same duplicate-before-consuming trick as the Ident case
                 // above, but StoreHeap consumes *two* values (the address,
@@ -871,9 +956,7 @@ impl<'a> Codegen<'a> {
                 // stored and the (possibly multi-instruction) address
                 // computation, not just below a single store_local.
                 self.builder.dup();
-                self.builder.load_local(info.base_addr_slot);
-                self.compile_expr(index)?;
-                self.builder.add_wrap();
+                self.emit_element_address(&info, &indices)?;
                 self.builder.store_heap();
                 Ok(())
             }
@@ -1914,8 +1997,167 @@ mod tests {
     }
 
     #[test]
-    fn nested_indexing_is_a_clean_compile_error_not_a_panic() {
+    fn too_many_subscripts_for_a_one_dimensional_array_is_a_clean_compile_error() {
         let err = compile("int f() { int m[4]; return m[0][0]; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(_, _)));
+    }
+    #[test]
+    fn a_two_dimensional_array_fills_and_reads_back_by_row_and_column() {
+        let src = "int f() {\n\
+                    \tint m[3][4];\n\
+                    \tfor (int y = 0; y < 3; y++) {\n\
+                    \t\tfor (int x = 0; x < 4; x++) { m[y][x] = y * 10 + x; }\n\
+                    \t}\n\
+                    \treturn m[2][3] * 1000 + m[1][2] * 100 + m[0][1];\n\
+                    }";
+        // m[2][3] = 23, m[1][2] = 12, m[0][1] = 1.
+        assert_eq!(
+            run(src, &[]).unwrap(),
+            Some(Value::Int(23 * 1000 + 12 * 100 + 1))
+        );
+    }
+
+    #[test]
+    fn a_two_dimensional_array_is_laid_out_row_major_like_real_c() {
+        // Writing m[1][0] and reading it back through the *previous row's*
+        // one-past-the-end column (m[0][4], on a 4-column array) lands on
+        // the same flat cell -- the layout real C's contiguous 2D array
+        // has. Reaching it through a runtime index sidesteps the
+        // compile-time per-dimension literal check on purpose (reading
+        // m[0][4] like that is out of bounds in strict C, formally; this
+        // only demonstrates the flat layout matches, it isn't a
+        // guarantee anyone should rely on in real code).
+        let src = "int f(int col) { int m[3][4]; m[1][0] = 7; return m[0][col]; }";
+        assert_eq!(run(src, &[Value::Int(4)]).unwrap(), Some(Value::Int(7)));
+        assert_eq!(run(src, &[Value::Int(3)]).unwrap(), Some(Value::Int(0)));
+    }
+
+    #[test]
+    fn a_three_dimensional_array_works_the_same_way() {
+        let src = "int f() {\n\
+                    \tint c[2][3][4];\n\
+                    \tfor (int a = 0; a < 2; a++) {\n\
+                    \t\tfor (int b = 0; b < 3; b++) {\n\
+                    \t\t\tfor (int d = 0; d < 4; d++) { c[a][b][d] = a * 100 + b * 10 + d; }\n\
+                    \t\t}\n\
+                    \t}\n\
+                    \treturn c[1][2][3] + c[0][2][1] + c[1][0][0];\n\
+                    }";
+        // 123 + 21 + 100.
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(244)));
+    }
+
+    #[test]
+    fn compound_assignment_on_a_two_dimensional_element_works() {
+        let src = "int f() {\n\
+                    \tint m[2][3];\n\
+                    \tm[1][2] = 5;\n\
+                    \tm[1][2] += 3;\n\
+                    \tm[1][2] *= 2;\n\
+                    \treturn m[1][2];\n\
+                    }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(16)));
+    }
+
+    #[test]
+    fn an_assignment_to_a_two_dimensional_element_is_also_a_value() {
+        let src = "int f() {\n\
+                    \tint m[2][3];\n\
+                    \tint a = (m[1][2] = 5);\n\
+                    \treturn a + m[1][2];\n\
+                    }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(10)));
+    }
+
+    #[test]
+    fn subscripts_can_themselves_be_expressions_including_other_array_reads() {
+        let src = "int f(int y) {\n\
+                    \tint m[3][4];\n\
+                    \tint pick[2];\n\
+                    \tpick[0] = 2; pick[1] = 3;\n\
+                    \tm[2][3] = 9;\n\
+                    \tm[y + 1][pick[1] - 1] = 4;\n\
+                    \treturn m[pick[0]][pick[1]] * 10 + m[y + 1][pick[1] - 1];\n\
+                    }";
+        // y = 0: m[1][2] = 4, m[2][3] = 9 -> 9 * 10 + 4.
+        assert_eq!(run(src, &[Value::Int(0)]).unwrap(), Some(Value::Int(94)));
+    }
+
+    #[test]
+    fn a_two_dimensional_array_respects_its_element_type() {
+        // uint32_t elements: 0 - 1 must wrap to u32::MAX through the
+        // same truncation a 1D array element or scalar gets.
+        let src = "uint32_t f() {\n\
+                    \tuint32_t m[2][2];\n\
+                    \tm[1][1] = 0;\n\
+                    \tm[1][1] -= 1;\n\
+                    \treturn m[1][1];\n\
+                    }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(0xFFFF_FFFF)));
+    }
+
+    #[test]
+    fn two_dimensional_arrays_in_a_helper_and_the_entry_and_next_to_each_other_dont_collide() {
+        let src = "int helper() {\n\
+                    \tint a[2][2];\n\
+                    \ta[0][0] = 100; a[0][1] = 101; a[1][0] = 102; a[1][1] = 103;\n\
+                    \treturn a[0][0] + a[0][1] + a[1][0] + a[1][1];\n\
+                    }\n\
+                    int main() {\n\
+                    \tint a[2][2];\n\
+                    \tint b[2][2];\n\
+                    \ta[0][0] = 1; a[0][1] = 2; a[1][0] = 3; a[1][1] = 4;\n\
+                    \tb[0][0] = 10; b[0][1] = 20; b[1][0] = 30; b[1][1] = 40;\n\
+                    \treturn helper() + a[1][1] + b[1][1] + a[0][0] + b[0][0];\n\
+                    }";
+        // helper() = 406; 4 + 40 + 1 + 10 = 55.
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(461)));
+    }
+
+    #[test]
+    fn a_literal_out_of_bounds_subscript_is_caught_against_its_own_dimension() {
+        // int m[3][4]: row 3 doesn't exist, column 4 doesn't exist, and a
+        // negative literal column doesn't either -- even though m[0][4]'s
+        // flat offset (4) would still be a valid heap address.
+        for bad in ["m[3][0]", "m[0][4]", "m[0][-1]", "m[-1][0]"] {
+            let src = format!("int f() {{ int m[3][4]; return {bad}; }}");
+            assert!(
+                matches!(compile(&src), Err(CcError::Parse(_, _))),
+                "{bad} should be a compile error"
+            );
+        }
+        // The last valid cell in each dimension still compiles.
+        assert!(compile("int f() { int m[3][4]; return m[2][3]; }").is_ok());
+    }
+
+    #[test]
+    fn indexing_a_multi_dimensional_array_with_too_few_subscripts_is_a_clean_error() {
+        // `m[1]` on a 2D array names a whole row, i.e. a pointer in real C
+        // -- not supported yet, and must not silently read a scalar.
+        let err = compile("int f() { int m[3][4]; return m[1]; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(_, _)));
+        let err = compile("int f() { int m[3][4]; m[1] = 5; return 0; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(_, _)));
+        let err = compile("int f() { int m[2][3][4]; return m[1][2]; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(_, _)));
+    }
+
+    #[test]
+    fn too_many_subscripts_for_a_two_dimensional_array_is_a_clean_error() {
+        let err = compile("int f() { int m[3][4]; return m[0][0][0]; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(_, _)));
+    }
+
+    #[test]
+    fn indexing_a_call_result_is_a_clean_error_not_a_panic() {
+        let err = compile("int g() { return 1; }\nint f() { return g()[0]; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(_, _)));
+    }
+
+    #[test]
+    fn a_multi_dimensional_array_whose_total_size_overflows_is_a_clean_error() {
+        // 65536 * 65536 = 2^32, one past u32::MAX.
+        let err = compile("int f() { int m[65536][65536]; return 0; }").unwrap_err();
         assert!(matches!(err, CcError::Parse(_, _)));
     }
 }

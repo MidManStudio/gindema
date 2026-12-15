@@ -9,15 +9,19 @@
 //! stage can report an error against it without needing to re-derive it.
 //!
 //! Still no pointers or structs, matching gindema-cc's v1 scope -- but
-//! single-dimension arrays now exist (see [`Stmt::ArrayDecl`],
-//! [`Expr::Index`], [`Lvalue::Index`]). A declared variable's *scalar*
-//! type is always one of [`crate::types::CType`]'s kinds; an array's
-//! element type is too, but [`CType`] itself has no "array of T" variant
-//! -- array-ness lives in which [`Stmt`]/[`Lvalue`] variant is used, not
-//! in the type system, which stays exactly as small as it was before
-//! arrays existed. [`Expr::Index`] nests structurally
-//! (`matrix[i][j]` parses as `Index(Index(matrix, i), j)`), but codegen
-//! only resolves a single level for now -- see `docs/gindema-cc.md`.
+//! fixed-size arrays of any dimension count now exist (see
+//! [`Stmt::ArrayDecl`], [`Expr::Index`], [`Lvalue::Index`]). A declared
+//! variable's *scalar* type is always one of [`crate::types::CType`]'s
+//! kinds; an array's element type is too, but [`CType`] itself has no
+//! "array of T" variant -- array-ness lives in which
+//! [`Stmt::ArrayDecl`]/[`Lvalue`] variant is used (and in the declared
+//! `dims` list), not in the type system, which stays exactly as small as
+//! it was before arrays existed. [`Expr::Index`] nests structurally
+//! (`matrix[i][j]` parses as `Index(Index(matrix, i), j)`); codegen
+//! flattens a complete chain of subscripts into one row-major offset,
+//! and rejects a *partial* chain (`matrix[i]` on a 2D array -- a row is
+//! a pointer in real C, which gindema-cc has no notion of yet) -- see
+//! `docs/gindema-cc.md`.
 
 use crate::types::CType;
 
@@ -33,9 +37,10 @@ pub enum Lvalue {
     /// `base[index]`. `base` is itself an [`Expr`], not necessarily just
     /// an identifier, so `matrix[i][j]`'s outer assignment target can be
     /// built the same way reading it is -- see [`Expr::Index`]. Codegen
-    /// requires `base` to ultimately resolve to a declared array
-    /// variable with no further nesting (see the module doc comment);
-    /// this enum doesn't restrict the shape itself.
+    /// requires the whole chain of nested subscripts to bottom out at a
+    /// declared array variable and to supply exactly one index per
+    /// declared dimension (see the module doc comment); this enum
+    /// doesn't restrict the shape itself.
     Index(Box<Expr>, Box<Expr>),
 }
 
@@ -114,8 +119,9 @@ pub enum Expr {
     /// `base[index]`, reading an array element. The parser builds this
     /// for *any* postfix `[...]`, with no restriction on `base`'s shape
     /// (so nested indexing parses structurally -- see the module doc
-    /// comment); codegen is what requires `base` to resolve to a plain,
-    /// declared array with no further nesting.
+    /// comment); codegen is what requires the whole chain to bottom out
+    /// at a declared array and to supply one index per declared
+    /// dimension.
     Index(Box<Expr>, Box<Expr>, usize),
     /// `lvalue = value`.
     Assign(Lvalue, Box<Expr>, usize),
@@ -165,11 +171,12 @@ pub enum Stmt {
         /// 1-based source line.
         line: usize,
     },
-    /// `elem_ty name[len];`. `len` is a fixed, compile-time size -- the
-    /// parser requires an integer literal there, not a general constant
-    /// expression (`arr[2 + 3]` isn't accepted, just `arr[5]`); this is a
-    /// deliberate v1 simplification; see `docs/gindema-cc.md`. No
-    /// initializer list (`= { ... }`) exists yet either -- a declared
+    /// `elem_ty name[d0];`, `elem_ty name[d0][d1];`, and so on. Every
+    /// dimension's length is a fixed, compile-time size -- the parser
+    /// requires an integer literal in each `[...]`, not a general
+    /// constant expression (`arr[2 + 3]` isn't accepted, just `arr[5]`);
+    /// this is a deliberate v1 simplification; see `docs/gindema-cc.md`.
+    /// No initializer list (`= { ... }`) exists yet either -- a declared
     /// array starts zero-filled, the same default `gindema-vm`'s own heap
     /// already has.
     ArrayDecl {
@@ -177,8 +184,12 @@ pub enum Stmt {
         elem_ty: CType,
         /// The array's name.
         name: String,
-        /// The array's fixed length.
-        len: u32,
+        /// The array's fixed length in each dimension, outermost first
+        /// (`int m[3][4]` is `[3, 4]`). Never empty -- a plain scalar
+        /// declaration is [`Stmt::VarDecl`], not this. Laid out in
+        /// row-major order, the same as real C: `m[y][x]` is element
+        /// `y * 4 + x` of the underlying flat storage.
+        dims: Vec<u32>,
         /// 1-based source line.
         line: usize,
     },
