@@ -35,6 +35,7 @@
 use logos::Logos;
 
 use crate::error::CcError;
+use crate::types::CType;
 
 /// The error [`Token`]'s generated lexer reports for text matching no
 /// pattern, or for an integer-literal callback that failed. Kept separate
@@ -125,6 +126,18 @@ pub enum Token {
     /// `continue`.
     #[token("continue")]
     Continue,
+    /// `do`.
+    #[token("do")]
+    Do,
+    /// `switch`.
+    #[token("switch")]
+    Switch,
+    /// `case`.
+    #[token("case")]
+    Case,
+    /// `default`.
+    #[token("default")]
+    DefaultKw,
 
     /// An identifier: `[A-Za-z_][A-Za-z0-9_]*`, after every keyword above
     /// has had first refusal at the same text. A keyword's `#[token]`
@@ -134,18 +147,31 @@ pub enum Token {
     #[regex(r"[A-Za-z_][A-Za-z0-9_]*", |lex| lex.slice().to_string())]
     Ident(String),
 
-    /// An integer literal: decimal or `0x`/`0X` hex, with any combination
-    /// of `u`/`U`/`l`/`L` suffix characters stripped -- width and
-    /// signedness come from the type context at codegen, not the suffix
-    /// (see `docs/gindema-cc.md`). Stored as the value's `i64` bit
-    /// pattern: a literal that fits `u64` but not `i64`
-    /// (e.g. `0xFFFFFFFFFFFFFFFF`) round-trips as its reinterpreted `i64`
-    /// pattern, consistent with how gindema-vm's own `Value::Int` is
-    /// reused as unsigned storage elsewhere (see [`gindema_vm::OpCode::UDiv`]).
-    /// A literal that doesn't fit `u64` at all is a lex error.
+    /// An integer literal whose C type is plain `int`: a decimal or
+    /// `0x`/`0X` hex literal, with no suffix, whose value fits in an
+    /// `i32`. Every other integer literal is a [`Token::TypedLit`]
+    /// instead, with the type C's own rules give it.
+    ///
+    /// logos itself only ever produces this variant for a literal's
+    /// *value* (any combination of `u`/`U`/`l`/`L` suffix characters
+    /// stripped, as the `i64` bit pattern -- a literal that fits `u64`
+    /// but not `i64`, e.g. `0xFFFFFFFFFFFFFFFF`, round-trips as its
+    /// reinterpreted pattern); [`tokenize`] then looks at the literal's
+    /// own text for its suffix and radix and turns it into a
+    /// [`Token::TypedLit`] where the type isn't `int`. A literal that
+    /// doesn't fit `u64` at all is a lex error.
     #[regex(r"0[xX][0-9a-fA-F]+[uUlL]*", lex_hex_int)]
     #[regex(r"[0-9]+[uUlL]*", lex_dec_int)]
     IntLit(i64),
+
+    /// An integer literal whose C type isn't `int`: it has a `u`/`l`
+    /// suffix, or is too big for an `int` (a decimal one becomes `long`;
+    /// a hex one becomes `unsigned int`, `long` or `unsigned long`,
+    /// whichever first holds it -- C's real rules, with `long` pinned to
+    /// 64 bits like everywhere else in gindema-cc). The value is the
+    /// `i64` bit pattern. Never produced by logos directly -- only by
+    /// [`tokenize`], from an [`Token::IntLit`].
+    TypedLit((i64, CType)),
 
     // -- Multi-character operators first in this list purely for a human
     // reader's sake; `logos`'s generated matcher always prefers the
@@ -316,6 +342,68 @@ fn lex_dec_int(lex: &mut logos::Lexer<'_, Token>) -> Result<i64, LexError> {
     })
 }
 
+/// Gives an integer literal the type C's own rules give it, from its text
+/// (`slice`: digits plus any `u`/`l` suffix characters) and its value
+/// (`bits`: as the `u64` pattern, see [`Token::IntLit`]):
+///
+/// - no suffix, decimal: `int`, else `long`;
+/// - no suffix, hex: `int`, else `unsigned int`, else `long`, else
+///   `unsigned long`;
+/// - `u`: `unsigned int`, else `unsigned long`;
+/// - `l`/`ll`: `long` (a hex one that doesn't fit becomes `unsigned
+///   long`);
+/// - `ul`/`lu`/`ull`...: `unsigned long`.
+///
+/// Returns [`Token::IntLit`] when that type is `int`, [`Token::TypedLit`]
+/// otherwise. A decimal literal with no `u` suffix that doesn't fit `long`
+/// is an error (C would call it `unsigned long long` with a warning;
+/// write the `u` if that's what's meant).
+fn classify_int_literal(slice: &str, bits: i64) -> Result<Token, String> {
+    let lower = slice.to_ascii_lowercase();
+    let is_hex = lower.starts_with("0x");
+    let suffix_len = lower.len() - lower.trim_end_matches(['u', 'l']).len();
+    let suffix = &lower[lower.len() - suffix_len..];
+    let has_u = suffix.contains('u');
+    let has_l = suffix.contains('l');
+    let v = bits as u64;
+    let (fits_i32, fits_u32, fits_i64) = (
+        v <= i32::MAX as u64,
+        v <= u32::MAX as u64,
+        v <= i64::MAX as u64,
+    );
+    let ty = match (has_u, has_l, is_hex) {
+        (false, false, false) if fits_i32 => CType::Int,
+        (false, false, false) if fits_i64 => CType::Long,
+        (false, false, false) => {
+            return Err(format!(
+                "integer literal '{slice}' is too large for a signed type (add a 'u' suffix \
+                 if it's meant to be unsigned)"
+            ))
+        }
+        (false, false, true) if fits_i32 => CType::Int,
+        (false, false, true) if fits_u32 => CType::UInt,
+        (false, false, true) if fits_i64 => CType::Long,
+        (false, false, true) => CType::ULong,
+        (true, false, _) if fits_u32 => CType::UInt,
+        (true, false, _) => CType::ULong,
+        (false, true, false) if fits_i64 => CType::Long,
+        (false, true, false) => {
+            return Err(format!(
+                "integer literal '{slice}' is too large for a signed type (add a 'u' suffix \
+                 if it's meant to be unsigned)"
+            ))
+        }
+        (false, true, true) if fits_i64 => CType::Long,
+        (false, true, true) => CType::ULong,
+        (true, true, _) => CType::ULong,
+    };
+    Ok(if ty == CType::Int {
+        Token::IntLit(bits)
+    } else {
+        Token::TypedLit((bits, ty))
+    })
+}
+
 /// Tokenizes `source` in full, returning every token paired with its
 /// 1-based source line number, or the first [`CcError::Lex`] encountered.
 ///
@@ -328,6 +416,11 @@ pub fn tokenize(source: &str) -> Result<Vec<(Token, usize)>, CcError> {
     while let Some(result) = lexer.next() {
         let line = 1 + source[..lexer.span().start].matches('\n').count();
         match result {
+            Ok(Token::IntLit(bits)) => {
+                let token = classify_int_literal(lexer.slice(), bits)
+                    .map_err(|msg| CcError::Lex(line, msg))?;
+                tokens.push((token, line));
+            }
             Ok(token) => tokens.push((token, line)),
             Err(e) => return Err(CcError::Lex(line, e.to_string())),
         }
@@ -387,18 +480,71 @@ mod tests {
     }
 
     #[test]
-    fn decimal_and_hex_literals_strip_suffixes() {
+    fn decimal_and_hex_literals_get_the_type_c_gives_them() {
         assert_eq!(toks("42"), vec![Token::IntLit(42)]);
-        assert_eq!(toks("42u"), vec![Token::IntLit(42)]);
-        assert_eq!(toks("42UL"), vec![Token::IntLit(42)]);
-        assert_eq!(toks("42lu"), vec![Token::IntLit(42)]);
         assert_eq!(toks("0x2A"), vec![Token::IntLit(42)]);
-        assert_eq!(toks("0X2Au"), vec![Token::IntLit(42)]);
+        assert_eq!(toks("42u"), vec![Token::TypedLit((42, CType::UInt))]);
+        assert_eq!(toks("42UL"), vec![Token::TypedLit((42, CType::ULong))]);
+        assert_eq!(toks("42lu"), vec![Token::TypedLit((42, CType::ULong))]);
+        assert_eq!(toks("42l"), vec![Token::TypedLit((42, CType::Long))]);
+        assert_eq!(toks("42LL"), vec![Token::TypedLit((42, CType::Long))]);
+        assert_eq!(toks("0X2Au"), vec![Token::TypedLit((42, CType::UInt))]);
     }
 
     #[test]
-    fn a_hex_literal_fitting_u64_but_not_i64_is_its_i64_bit_pattern() {
-        assert_eq!(toks("0xFFFFFFFFFFFFFFFF"), vec![Token::IntLit(-1)]);
+    fn an_unsuffixed_literal_too_big_for_int_changes_type_the_way_c_says() {
+        // Decimal: int -> long. Hex: int -> unsigned -> long -> unsigned long.
+        assert_eq!(toks("2147483647"), vec![Token::IntLit(2147483647)]);
+        assert_eq!(
+            toks("2147483648"),
+            vec![Token::TypedLit((2147483648, CType::Long))]
+        );
+        assert_eq!(
+            toks("4294967295"),
+            vec![Token::TypedLit((4294967295, CType::Long))]
+        );
+        assert_eq!(toks("0x7FFFFFFF"), vec![Token::IntLit(0x7FFF_FFFF)]);
+        assert_eq!(
+            toks("0x80000000"),
+            vec![Token::TypedLit((0x8000_0000, CType::UInt))]
+        );
+        assert_eq!(
+            toks("0xFFFFFFFF"),
+            vec![Token::TypedLit((0xFFFF_FFFF, CType::UInt))]
+        );
+        assert_eq!(
+            toks("0x100000000"),
+            vec![Token::TypedLit((0x1_0000_0000, CType::Long))]
+        );
+        // A `u` suffix on a value that no longer fits 32 bits.
+        assert_eq!(
+            toks("4294967296u"),
+            vec![Token::TypedLit((4294967296, CType::ULong))]
+        );
+    }
+
+    #[test]
+    fn a_hex_literal_fitting_u64_but_not_i64_is_an_unsigned_long_with_its_bit_pattern() {
+        assert_eq!(
+            toks("0xFFFFFFFFFFFFFFFF"),
+            vec![Token::TypedLit((-1, CType::ULong))]
+        );
+        assert_eq!(
+            toks("14695981039346656037u"),
+            vec![Token::TypedLit((
+                14695981039346656037u64 as i64,
+                CType::ULong
+            ))]
+        );
+    }
+
+    #[test]
+    fn an_unsuffixed_decimal_too_big_for_a_signed_type_is_a_lex_error() {
+        // i64::MAX + 1: C would call this `unsigned long long` (with a
+        // warning); here you have to say `u`.
+        let err = tokenize("9223372036854775808").unwrap_err();
+        assert!(matches!(err, CcError::Lex(1, _)));
+        assert!(tokenize("9223372036854775808u").is_ok());
     }
 
     #[test]
@@ -507,5 +653,15 @@ mod tests {
                     \treturn x;\n\
                     }\n";
         assert!(tokenize(src).is_ok());
+    }
+    #[test]
+    fn the_new_statement_keywords_are_keywords_not_identifiers() {
+        assert_eq!(
+            toks("do switch case default"),
+            vec![Token::Do, Token::Switch, Token::Case, Token::DefaultKw]
+        );
+        // ...but only as whole words.
+        assert_eq!(toks("dont"), vec![Token::Ident("dont".to_string())]);
+        assert_eq!(toks("cases"), vec![Token::Ident("cases".to_string())]);
     }
 }

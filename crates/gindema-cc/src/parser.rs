@@ -12,16 +12,10 @@
 //! `docs/gindema-cc.md` -- these exist because essentially no real C
 //! function compiles without them, especially a `for` loop's own step
 //! clause, not because they were asked for):
-//! - Prefix and postfix `++`/`--`, restricted to a bare identifier operand
-//!   (not extended to an array element -- `arr[i]++` -- yet, even though
-//!   arrays now exist; see "Also not supported" below). Both desugar to
-//!   the same `name = name + 1`/`name = name - 1` at parse time -- this
-//!   loses postfix's "returns the *old* value" semantics when the result
-//!   is used as part of a larger expression (`x = i++ + 1`), which is
-//!   wrong C semantics in that specific case. It's exactly right for the
-//!   overwhelmingly common case of using either as a bare statement or a
-//!   `for` loop's step clause, where the produced value is discarded
-//!   anyway.
+//! - Prefix and postfix `++`/`--` on a variable or an array element,
+//!   parsed to [`Expr::IncDec`] with the real C value semantics (a
+//!   postfix form evaluates to the *old* value). A `for` loop's step
+//!   clause (`i++`) has to parse, which is why this exists at all.
 //! - Compound assignment (`+=`, `-=`, ... `>>=`), parsed to its own
 //!   [`Expr::CompoundAssign`] node (not desugared to `lvalue = lvalue OP
 //!   rhs` -- that would evaluate a side-effecting subscript twice).
@@ -33,40 +27,93 @@
 //!   practice; adding it needs an AST change ([`crate::ast::Stmt`] has no
 //!   `Block` variant) that didn't seem worth making until something real
 //!   actually needs it.
-//! - `++`/`--` on an array element (`arr[i]++`), and an array declared
-//!   with an initializer list (`int arr[3] = {1, 2, 3};` -- a declared
-//!   array always starts zero-filled instead, the same default
-//!   `gindema-vm`'s own heap already has). Neither is a parser-level gap
-//!   specifically -- see `docs/gindema-cc.md`'s notes on arrays for the
-//!   fuller picture, which spans this file and `codegen.rs` together.
 //! - An array's length in *every* dimension must be a literal integer
 //!   (`arr[5]`, `grid[4][8]`), not a general constant expression
 //!   (`arr[2 + 3]`) -- `parse_array_dims` below is where that's enforced.
 
-use crate::ast::{BinOp, Expr, Function, Lvalue, Param, Stmt, UnOp};
+use crate::ast::{
+    BinOp, CaseLabel, Expr, Function, Global, Initializer, Lvalue, Param, Stmt, SwitchArm,
+    TranslationUnit, UnOp,
+};
 use crate::error::CcError;
 use crate::lexer::{tokenize, Token};
 use crate::types::{self, CType};
 
 /// Parses `source` from scratch: tokenizes, then parses every function
-/// definition in it.
+/// definition in it. A source that also declares file-scope variables is
+/// an error here -- use [`parse_unit`] for those.
 pub fn parse(source: &str) -> Result<Vec<Function>, CcError> {
+    let unit = parse_unit(source)?;
+    match unit.globals.first() {
+        Some(g) => Err(CcError::Parse(
+            g.line,
+            format!(
+                "file-scope variable '{}': this entry point only accepts functions (use parse_unit)",
+                g.name
+            ),
+        )),
+        None => Ok(unit.functions),
+    }
+}
+
+/// Parses `source` into its file-scope variables and functions.
+pub fn parse_unit(source: &str) -> Result<TranslationUnit, CcError> {
     let tokens = tokenize(source)?;
-    parse_program(&tokens)
+    parse_translation_unit(&tokens)
 }
 
 /// Parses an already-tokenized source into every function definition in
 /// it, in order. gindema-cc has no notion of a function prototype
-/// (declaration without a body) or of anything at top level besides
-/// function definitions.
+/// (declaration without a body).
 pub fn parse_program(tokens: &[(Token, usize)]) -> Result<Vec<Function>, CcError> {
+    let unit = parse_translation_unit(tokens)?;
+    match unit.globals.first() {
+        Some(g) => Err(CcError::Parse(
+            g.line,
+            format!("file-scope variable '{}' in a functions-only parse", g.name),
+        )),
+        None => Ok(unit.functions),
+    }
+}
+
+/// Parses an already-tokenized source into its file-scope variable
+/// declarations and function definitions, both in source order. A
+/// declaration is a function if a `(` follows its name, a variable
+/// otherwise.
+pub fn parse_translation_unit(tokens: &[(Token, usize)]) -> Result<TranslationUnit, CcError> {
     let eof_line = tokens.last().map_or(1, |(_, l)| *l);
     let mut rest = tokens;
-    let mut functions = Vec::new();
+    let mut unit = TranslationUnit::default();
     while !rest.is_empty() {
-        functions.push(parse_function(&mut rest, eof_line)?);
+        if is_function_ahead(rest) {
+            unit.functions.push(parse_function(&mut rest, eof_line)?);
+        } else {
+            unit.globals.push(parse_global_decl(&mut rest, eof_line)?);
+        }
     }
-    Ok(functions)
+    Ok(unit)
+}
+
+/// Whether the declaration starting at `tokens` is a function definition
+/// (a `(` follows the name) rather than a variable. Anything it can't
+/// make sense of counts as a function, so [`parse_function`] is the one
+/// to report the error.
+fn is_function_ahead(tokens: &[(Token, usize)]) -> bool {
+    let mut probe = tokens;
+    while matches!(
+        probe.first(),
+        Some((Token::Static | Token::Inline | Token::Const, _))
+    ) {
+        probe = &probe[1..];
+    }
+    if types::parse_return_type(&mut probe).is_none() {
+        return true;
+    }
+    skip_const(&mut probe);
+    matches!(
+        (probe.first(), probe.get(1)),
+        (Some((Token::Ident(_), _)), Some((Token::LParen, _)))
+    ) || !matches!(probe.first(), Some((Token::Ident(_), _)))
 }
 
 fn line_at(tokens: &[(Token, usize)], eof_line: usize) -> usize {
@@ -291,6 +338,8 @@ fn parse_stmt(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Stmt, C
     match tokens.first() {
         Some((Token::If, _)) => parse_if(tokens, eof_line),
         Some((Token::While, _)) => parse_while(tokens, eof_line),
+        Some((Token::Do, _)) => parse_do_while(tokens, eof_line),
+        Some((Token::Switch, _)) => parse_switch(tokens, eof_line),
         Some((Token::For, _)) => parse_for(tokens, eof_line),
         Some((Token::Return, _)) => {
             bump(tokens);
@@ -317,28 +366,35 @@ fn parse_stmt(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Stmt, C
 }
 
 /// A variable declaration (`ty name [= init];`), an array declaration
-/// (`ty name[len];`, `ty name[rows][cols];`, ...), or an expression used
-/// as a statement (`expr;`) --
-/// whichever the next tokens start. Shared by `parse_stmt`'s fallback and
-/// a `for` loop's own init clause (which can only ever be the first or
-/// third shape -- a `for` loop can't declare an array in its own init
-/// clause, the same as real C).
+/// (`ty name[len] [= {...}];`, `ty name[rows][cols];`, ...), a `static`
+/// local (storage that outlives the call), or an expression used as a
+/// statement (`expr;`) -- whichever the next tokens start. Shared by
+/// `parse_stmt`'s fallback and a `for` loop's own init clause (which can
+/// only ever be the first or last shape -- a `for` loop can't declare an
+/// array in its own init clause, the same as real C). `const` is accepted
+/// and ignored on a declaration.
 fn parse_decl_or_expr_stmt(
     tokens: &mut &[(Token, usize)],
     eof_line: usize,
 ) -> Result<Stmt, CcError> {
     let line = line_at(tokens, eof_line);
+    if matches!(tokens.first(), Some((Token::Static, _))) {
+        return Ok(Stmt::StaticLocal(parse_global_decl(tokens, eof_line)?));
+    }
     let mut probe = *tokens;
+    skip_const(&mut probe);
     if let Some(ty) = CType::parse(&mut probe) {
         *tokens = probe;
+        skip_const(tokens);
         let (name, _) = expect_ident(tokens, eof_line)?;
         if matches!(tokens.first(), Some((Token::LBracket, _))) {
-            let dims = parse_array_dims(tokens, eof_line)?;
+            let (dims, init) = parse_array_declarator(tokens, eof_line)?;
             expect(tokens, &Token::Semi, "';'", eof_line)?;
             return Ok(Stmt::ArrayDecl {
                 elem_ty: ty,
                 name,
                 dims,
+                init,
                 line,
             });
         }
@@ -362,6 +418,129 @@ fn parse_decl_or_expr_stmt(
     }
 }
 
+/// A variable declared at file scope, or `static` inside a function:
+/// `[static] [const] ty name [= init];` or the array form
+/// `[static] [const] ty name[len]... [= {...}];`. Leading `static`,
+/// `inline` and `const` are accepted and ignored apart from what `static`
+/// means for a local (handled by the caller).
+fn parse_global_decl(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Global, CcError> {
+    let line = line_at(tokens, eof_line);
+    while matches!(
+        tokens.first(),
+        Some((Token::Static | Token::Inline | Token::Const, _))
+    ) {
+        bump(tokens);
+    }
+    let ty = CType::parse(tokens)
+        .ok_or_else(|| CcError::Parse(line, "expected a variable type".to_string()))?;
+    skip_const(tokens);
+    let (name, _) = expect_ident(tokens, eof_line)?;
+    let (dims, init) = if matches!(tokens.first(), Some((Token::LBracket, _))) {
+        parse_array_declarator(tokens, eof_line)?
+    } else if matches!(tokens.first(), Some((Token::Assign, _))) {
+        bump(tokens);
+        (Vec::new(), Some(parse_initializer(tokens, eof_line)?))
+    } else {
+        (Vec::new(), None)
+    };
+    expect(tokens, &Token::Semi, "';'", eof_line)?;
+    Ok(Global {
+        name,
+        ty,
+        dims,
+        init,
+        line,
+    })
+}
+
+/// Everything after an array's name up to (not including) the `;`: its
+/// `[len]` suffixes and an optional `= {...}` initializer. The first
+/// length may be left empty (`int a[] = {1, 2, 3};`) if an initializer
+/// follows, in which case it's counted from the initializer; every other
+/// length must be a literal.
+fn parse_array_declarator(
+    tokens: &mut &[(Token, usize)],
+    eof_line: usize,
+) -> Result<(Vec<u32>, Option<Initializer>), CcError> {
+    let line = line_at(tokens, eof_line);
+    let first_open = matches!(
+        (tokens.first(), tokens.get(1)),
+        (Some((Token::LBracket, _)), Some((Token::RBracket, _)))
+    );
+    let mut dims = Vec::new();
+    if first_open {
+        bump(tokens);
+        bump(tokens);
+    }
+    dims.extend(parse_array_dims_allowing_none(tokens, eof_line)?);
+    let init = if matches!(tokens.first(), Some((Token::Assign, _))) {
+        bump(tokens);
+        Some(parse_initializer(tokens, eof_line)?)
+    } else {
+        None
+    };
+    if first_open {
+        let Some(Initializer::List(items)) = &init else {
+            return Err(CcError::Parse(
+                line,
+                "an array declared with an empty first length needs a brace initializer \
+                 to count it from"
+                    .to_string(),
+            ));
+        };
+        let inner: u64 = dims.iter().map(|&d| u64::from(d)).product();
+        dims.insert(0, infer_first_dim(items, inner.max(1)));
+    }
+    Ok((dims, init))
+}
+
+/// How many entries an array's first dimension needs to hold `items`, the
+/// top-level items of its initializer: each braced item is one entry, and
+/// each run of bare values (C's "brace elision") fills entries `inner`
+/// values at a time, where `inner` is the number of scalars in one entry
+/// (1 for a one-dimensional array).
+fn infer_first_dim(items: &[Initializer], inner: u64) -> u32 {
+    let mut entries: u64 = 0;
+    let mut pending: u64 = 0;
+    for item in items {
+        match item {
+            Initializer::Expr(_) => pending += 1,
+            Initializer::List(_) => {
+                entries += pending.div_ceil(inner);
+                pending = 0;
+                entries += 1;
+            }
+        }
+    }
+    entries += pending.div_ceil(inner);
+    u32::try_from(entries).unwrap_or(u32::MAX)
+}
+
+/// `{a, b, {c, d}}` or a plain expression; a trailing comma is allowed.
+fn parse_initializer(
+    tokens: &mut &[(Token, usize)],
+    eof_line: usize,
+) -> Result<Initializer, CcError> {
+    if !matches!(tokens.first(), Some((Token::LBrace, _))) {
+        return Ok(Initializer::Expr(parse_expr(tokens, eof_line)?));
+    }
+    bump(tokens);
+    let mut items = Vec::new();
+    loop {
+        if matches!(tokens.first(), Some((Token::RBrace, _))) {
+            break;
+        }
+        items.push(parse_initializer(tokens, eof_line)?);
+        if matches!(tokens.first(), Some((Token::Comma, _))) {
+            bump(tokens);
+        } else {
+            break;
+        }
+    }
+    expect(tokens, &Token::RBrace, "'}'", eof_line)?;
+    Ok(Initializer::List(items))
+}
+
 /// One or more `[len]` suffixes after an array's name, outermost first --
 /// `[3][4]` is `vec![3, 4]`. Every `len` must be a non-negative integer
 /// literal (see the module doc comment); the caller has already
@@ -376,6 +555,16 @@ fn parse_array_dims(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<V
         dims.push(len);
     }
     Ok(dims)
+}
+
+/// The `[len]` suffixes still to come after a declaration's first
+/// (possibly empty) one -- the same as [`parse_array_dims`], except that
+/// there may be none at all (`int a[] = {...}` has no more brackets).
+fn parse_array_dims_allowing_none(
+    tokens: &mut &[(Token, usize)],
+    eof_line: usize,
+) -> Result<Vec<u32>, CcError> {
+    parse_array_dims(tokens, eof_line)
 }
 
 /// One array dimension's length: a non-negative integer literal that
@@ -432,6 +621,79 @@ fn parse_while(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Stmt, 
     expect(tokens, &Token::RParen, "')'", eof_line)?;
     let body = parse_body(tokens, eof_line)?;
     Ok(Stmt::While { cond, body, line })
+}
+
+fn parse_do_while(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Stmt, CcError> {
+    let line = line_at(tokens, eof_line);
+    bump(tokens); // 'do'
+    let body = parse_body(tokens, eof_line)?;
+    expect(tokens, &Token::While, "'while'", eof_line)?;
+    expect(tokens, &Token::LParen, "'('", eof_line)?;
+    let cond = parse_expr(tokens, eof_line)?;
+    expect(tokens, &Token::RParen, "')'", eof_line)?;
+    expect(tokens, &Token::Semi, "';'", eof_line)?;
+    Ok(Stmt::DoWhile { body, cond, line })
+}
+
+/// `switch (expr) { case A: ... case B: case C: ... default: ... }`.
+/// Labels may only appear directly in the switch's braces (not nested
+/// inside another statement, as C technically allows for Duff's-device
+/// style code), and the first thing in the braces must be a label. A run
+/// of consecutive labels shares one arm.
+fn parse_switch(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Stmt, CcError> {
+    let line = line_at(tokens, eof_line);
+    bump(tokens); // 'switch'
+    expect(tokens, &Token::LParen, "'('", eof_line)?;
+    let scrutinee = parse_expr(tokens, eof_line)?;
+    expect(tokens, &Token::RParen, "')'", eof_line)?;
+    expect(tokens, &Token::LBrace, "'{'", eof_line)?;
+    let mut arms: Vec<SwitchArm> = Vec::new();
+    loop {
+        match tokens.first() {
+            Some((Token::RBrace, _)) => {
+                bump(tokens);
+                break;
+            }
+            Some((Token::Case | Token::DefaultKw, _)) => {
+                let mut labels = Vec::new();
+                while let Some((Token::Case | Token::DefaultKw, _)) = tokens.first() {
+                    if matches!(tokens.first(), Some((Token::Case, _))) {
+                        bump(tokens);
+                        labels.push(CaseLabel::Case(parse_conditional(tokens, eof_line)?));
+                    } else {
+                        bump(tokens);
+                        labels.push(CaseLabel::Default);
+                    }
+                    expect(tokens, &Token::Colon, "':'", eof_line)?;
+                }
+                let mut body = Vec::new();
+                while !matches!(
+                    tokens.first(),
+                    Some((Token::Case | Token::DefaultKw | Token::RBrace, _)) | None
+                ) {
+                    body.push(parse_stmt(tokens, eof_line)?);
+                }
+                arms.push(SwitchArm { labels, body });
+            }
+            Some((t, l)) => {
+                return Err(CcError::Parse(
+                    *l,
+                    format!("expected 'case' or 'default' inside a switch, found {t:?}"),
+                ))
+            }
+            None => {
+                return Err(CcError::Parse(
+                    eof_line,
+                    "unexpected end of input inside a switch".to_string(),
+                ))
+            }
+        }
+    }
+    Ok(Stmt::Switch {
+        scrutinee,
+        arms,
+        line,
+    })
 }
 
 fn parse_for(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Stmt, CcError> {
@@ -509,7 +771,7 @@ fn compound_assign_op(t: &Token) -> Option<BinOp> {
 /// literal, a binary expression, a function call) is a clean parse error
 /// right there instead.
 fn parse_assignment(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Expr, CcError> {
-    let left = parse_or(tokens, eof_line)?;
+    let left = parse_conditional(tokens, eof_line)?;
     if matches!(tokens.first(), Some((Token::Assign, _))) {
         let line = left.line();
         let lvalue = expr_to_lvalue(left, line)?;
@@ -525,6 +787,28 @@ fn parse_assignment(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<E
         return Ok(Expr::CompoundAssign(lvalue, op, Box::new(rhs), line));
     }
     Ok(left)
+}
+
+/// `cond ? then : else`, right-associative (`a ? b : c ? d : e` is
+/// `a ? b : (c ? d : e)`). The middle operand may be any expression; the
+/// last is another conditional, so `a ? b : c = d` doesn't silently parse
+/// as an assignment to the whole conditional, which C rejects too.
+fn parse_conditional(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Expr, CcError> {
+    let cond = parse_or(tokens, eof_line)?;
+    if !matches!(tokens.first(), Some((Token::Question, _))) {
+        return Ok(cond);
+    }
+    let line = cond.line();
+    bump(tokens);
+    let then_value = parse_expr(tokens, eof_line)?;
+    expect(tokens, &Token::Colon, "':'", eof_line)?;
+    let else_value = parse_conditional(tokens, eof_line)?;
+    Ok(Expr::Ternary(
+        Box::new(cond),
+        Box::new(then_value),
+        Box::new(else_value),
+        line,
+    ))
 }
 
 /// Converts an already-parsed [`Expr`] into an [`Lvalue`], for whichever
@@ -630,13 +914,28 @@ fn parse_unary(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Expr, 
             parse_unary(tokens, eof_line)
         }
         Some((Token::PlusPlus | Token::MinusMinus, _)) => parse_prefix_incr_decr(tokens, eof_line),
+        // `(type)operand` -- a cast, if what's in the parentheses is a
+        // type name; otherwise an ordinary parenthesized expression,
+        // handled by `parse_primary`.
+        Some((Token::LParen, _)) => {
+            let mut probe = &tokens[1..];
+            skip_const(&mut probe);
+            if let Some(ty) = CType::parse(&mut probe) {
+                skip_const(&mut probe);
+                if matches!(probe.first(), Some((Token::RParen, _))) {
+                    *tokens = &probe[1..];
+                    let operand = parse_unary(tokens, eof_line)?;
+                    return Ok(Expr::Cast(ty, Box::new(operand), line));
+                }
+            }
+            parse_postfix(tokens, eof_line)
+        }
         _ => parse_postfix(tokens, eof_line),
     }
 }
 
-/// `++name`/`--name` -- see the module doc comment for why this is
-/// restricted to a bare identifier and why it desugars the same way
-/// postfix does.
+/// `++x`/`--x` on a variable or an array element -- see
+/// [`Expr::IncDec`].
 fn parse_prefix_incr_decr(
     tokens: &mut &[(Token, usize)],
     eof_line: usize,
@@ -644,25 +943,17 @@ fn parse_prefix_incr_decr(
     let line = line_at(tokens, eof_line);
     let is_incr = matches!(tokens.first(), Some((Token::PlusPlus, _)));
     bump(tokens);
-    let (name, ident_line) = expect_ident(tokens, eof_line)?;
-    let op = if is_incr { BinOp::Add } else { BinOp::Sub };
-    let combined = Expr::Binary(
-        op,
-        Box::new(Expr::Ident(name.clone(), ident_line)),
-        Box::new(Expr::IntLit(1, line)),
-        line,
-    );
-    Ok(Expr::Assign(Lvalue::Ident(name), Box::new(combined), line))
+    let operand = parse_unary(tokens, eof_line)?;
+    let target = expr_to_lvalue(operand, line)?;
+    Ok(Expr::IncDec(target, is_incr, true, line))
 }
 
 /// A primary expression, then as many `[index]` subscripts as follow
 /// (chaining lets `matrix[i][j]` parse structurally as
 /// `Index(Index(matrix, i), j)`; codegen is what flattens a complete
-/// chain into one row-major offset), then
-/// `++`/`--` if what's left directly after all of those is a bare
-/// identifier (see the module doc comment on why `++`/`--` stays
-/// restricted to that one shape for now, not extended to an array
-/// element too).
+/// chain into one row-major offset), then a single `++`/`--` if one
+/// follows -- valid after a variable or an array element, see
+/// [`Expr::IncDec`].
 fn parse_postfix(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Expr, CcError> {
     let mut expr = parse_primary(tokens, eof_line)?;
     while matches!(tokens.first(), Some((Token::LBracket, _))) {
@@ -672,23 +963,15 @@ fn parse_postfix(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Expr
         expect(tokens, &Token::RBracket, "']'", eof_line)?;
         expr = Expr::Index(Box::new(expr), Box::new(index), line);
     }
-    if let Expr::Ident(name, line) = &expr {
-        if matches!(
-            tokens.first(),
-            Some((Token::PlusPlus, _)) | Some((Token::MinusMinus, _))
-        ) {
-            let is_incr = matches!(tokens.first(), Some((Token::PlusPlus, _)));
-            let (name, line) = (name.clone(), *line);
-            bump(tokens);
-            let op = if is_incr { BinOp::Add } else { BinOp::Sub };
-            let combined = Expr::Binary(
-                op,
-                Box::new(Expr::Ident(name.clone(), line)),
-                Box::new(Expr::IntLit(1, line)),
-                line,
-            );
-            return Ok(Expr::Assign(Lvalue::Ident(name), Box::new(combined), line));
-        }
+    if matches!(
+        tokens.first(),
+        Some((Token::PlusPlus | Token::MinusMinus, _))
+    ) {
+        let is_incr = matches!(tokens.first(), Some((Token::PlusPlus, _)));
+        let line = expr.line();
+        let target = expr_to_lvalue(expr, line)?;
+        bump(tokens);
+        return Ok(Expr::IncDec(target, is_incr, false, line));
     }
     Ok(expr)
 }
@@ -700,6 +983,11 @@ fn parse_primary(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Expr
             let v = *v;
             bump(tokens);
             Ok(Expr::IntLit(v, line))
+        }
+        Some((Token::TypedLit((v, ty)), _)) => {
+            let (v, ty) = (*v, *ty);
+            bump(tokens);
+            Ok(Expr::TypedLit(v, ty, line))
         }
         Some((Token::True, _)) => {
             bump(tokens);
@@ -897,21 +1185,52 @@ mod tests {
     }
 
     #[test]
-    fn postfix_and_prefix_increment_desugar_to_the_same_assignment() {
-        let post = parse("int f(int i) { i++; return i; }").unwrap();
-        let pre = parse("int f(int i) { ++i; return i; }").unwrap();
-        let expected = Stmt::Expr(Expr::Assign(
-            Lvalue::Ident("i".to_string()),
-            Box::new(Expr::Binary(
-                BinOp::Add,
-                Box::new(Expr::Ident("i".to_string(), 1)),
-                Box::new(Expr::IntLit(1, 1)),
-                1,
-            )),
-            1,
+    fn increment_and_decrement_parse_to_inc_dec_nodes_with_the_right_flags() {
+        let i = || Lvalue::Ident("i".to_string());
+        for (src, incr, prefix) in [
+            ("i++", true, false),
+            ("++i", true, true),
+            ("i--", false, false),
+            ("--i", false, true),
+        ] {
+            let funcs = parse(&format!("int f(int i) {{ {src}; return i; }}")).unwrap();
+            assert_eq!(
+                funcs[0].body[0],
+                Stmt::Expr(Expr::IncDec(i(), incr, prefix, 1)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn increment_and_decrement_work_on_array_elements_too() {
+        let funcs = parse("int f() { int a[4]; a[2]++; --a[1]; return 0; }").unwrap();
+        let elem = |n| {
+            Lvalue::Index(
+                Box::new(Expr::Ident("a".to_string(), 1)),
+                Box::new(Expr::IntLit(n, 1)),
+            )
+        };
+        assert_eq!(
+            funcs[0].body[1],
+            Stmt::Expr(Expr::IncDec(elem(2), true, false, 1))
+        );
+        assert_eq!(
+            funcs[0].body[2],
+            Stmt::Expr(Expr::IncDec(elem(1), false, true, 1))
+        );
+    }
+
+    #[test]
+    fn incrementing_something_that_isnt_an_lvalue_is_a_parse_error() {
+        assert!(matches!(
+            parse("int f() { 5++; return 0; }").unwrap_err(),
+            CcError::Parse(1, _)
         ));
-        assert_eq!(post[0].body[0], expected);
-        assert_eq!(pre[0].body[0], expected);
+        assert!(matches!(
+            parse("int f(int a, int b) { ++(a + b); return 0; }").unwrap_err(),
+            CcError::Parse(1, _)
+        ));
     }
 
     #[test]
@@ -937,9 +1256,10 @@ mod tests {
             Some(Stmt::VarDecl { name, .. }) if name == "i"
         ));
         assert!(matches!(cond, Some(Expr::Binary(BinOp::Lt, _, _, _))));
-        // The step (`i++`) desugars to an assignment, same as the
-        // standalone postfix-increment test above.
-        assert!(matches!(step, Some(Expr::Assign(Lvalue::Ident(name), _, _)) if name == "i"));
+        assert!(matches!(
+            step,
+            Some(Expr::IncDec(Lvalue::Ident(name), true, false, _)) if name == "i"
+        ));
     }
 
     #[test]
@@ -1007,6 +1327,7 @@ mod tests {
                 elem_ty: CType::Int,
                 name: "arr".to_string(),
                 dims: vec![5],
+                init: None,
                 line: 1,
             }
         );
@@ -1021,6 +1342,7 @@ mod tests {
                 elem_ty: CType::Int,
                 name: "m".to_string(),
                 dims: vec![3, 4],
+                init: None,
                 line: 1,
             }
         );
@@ -1035,6 +1357,7 @@ mod tests {
                 elem_ty: CType::UInt,
                 name: "c".to_string(),
                 dims: vec![2, 3, 4],
+                init: None,
                 line: 1,
             }
         );
@@ -1283,5 +1606,310 @@ mod tests {
             let err = parse(&format!("int f({bad}) {{ return 0; }}")).unwrap_err();
             assert!(matches!(err, CcError::Parse(_, _)), "{bad}: {err:?}");
         }
+    }
+    // ---- casts, ternary, typed literals ----
+
+    fn first_stmt_expr(src: &str) -> Expr {
+        let funcs = parse(src).unwrap();
+        match &funcs[0].body[0] {
+            Stmt::Expr(e) => e.clone(),
+            Stmt::Return(Some(e), _) => e.clone(),
+            other => panic!("expected an expression statement, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cast_parses_with_every_type_spelling_and_binds_as_a_unary() {
+        for (ty_src, ty) in [
+            ("int", CType::Int),
+            ("uint8_t", CType::UInt8),
+            ("unsigned char", CType::UInt8),
+            ("unsigned", CType::UInt),
+            ("int64_t", CType::Long),
+            ("const int", CType::Int),
+            ("bool", CType::Bool),
+        ] {
+            let e = first_stmt_expr(&format!("int f(int x) {{ return ({ty_src})x; }}"));
+            assert_eq!(
+                e,
+                Expr::Cast(ty, Box::new(Expr::Ident("x".to_string(), 1)), 1),
+                "({ty_src})x"
+            );
+        }
+        // A cast binds tighter than `+`: (int)a + b is ((int)a) + b.
+        let e = first_stmt_expr("int f(int a, int b) { return (int)a + b; }");
+        assert!(matches!(
+            e,
+            Expr::Binary(BinOp::Add, l, _, _) if matches!(*l, Expr::Cast(CType::Int, _, _))
+        ));
+        // ...and applies to a whole unary operand, including another cast.
+        let e = first_stmt_expr("int f(int a) { return (int)(uint8_t)a; }");
+        assert!(matches!(
+            e,
+            Expr::Cast(CType::Int, inner, _) if matches!(*inner, Expr::Cast(CType::UInt8, _, _))
+        ));
+    }
+
+    #[test]
+    fn a_parenthesized_non_type_is_still_just_parentheses() {
+        let e = first_stmt_expr("int f(int x) { return (x); }");
+        assert_eq!(e, Expr::Ident("x".to_string(), 1));
+        let e = first_stmt_expr("int f(int x) { return (x + 1) * 2; }");
+        assert!(matches!(e, Expr::Binary(BinOp::Mul, _, _, _)));
+    }
+
+    #[test]
+    fn a_ternary_parses_right_associatively_and_below_logical_or() {
+        let e = first_stmt_expr("int f(int a, int b, int c) { return a ? b : c ? 1 : 2; }");
+        let Expr::Ternary(cond, then_value, else_value, _) = e else {
+            panic!("expected a ternary");
+        };
+        assert_eq!(*cond, Expr::Ident("a".to_string(), 1));
+        assert_eq!(*then_value, Expr::Ident("b".to_string(), 1));
+        assert!(
+            matches!(*else_value, Expr::Ternary(..)),
+            "right-associative"
+        );
+        // `||` binds tighter than `?:`.
+        let e = first_stmt_expr("int f(int a, int b) { return a || b ? 1 : 2; }");
+        assert!(matches!(
+            e,
+            Expr::Ternary(c, _, _, _) if matches!(*c, Expr::Binary(BinOp::Or, ..))
+        ));
+        // The middle operand can itself be a full expression, including an
+        // assignment, as in C.
+        let e = first_stmt_expr("int f(int a, int b) { return a ? b = 1 : 2; }");
+        assert!(matches!(
+            e,
+            Expr::Ternary(_, t, _, _) if matches!(*t, Expr::Assign(..))
+        ));
+    }
+
+    #[test]
+    fn assigning_a_ternary_and_nesting_one_in_a_condition_both_parse() {
+        let e = first_stmt_expr("int f(int a, int x) { x = a ? 1 : 2; return x; }");
+        assert!(matches!(
+            e,
+            Expr::Assign(_, v, _) if matches!(*v, Expr::Ternary(..))
+        ));
+        assert!(parse("int f(int a) { if (a ? 1 : 0) { return 1; } return 0; }").is_ok());
+        // A ternary can't be assigned to.
+        assert!(matches!(
+            parse("int f(int a, int b) { a ? b : a = 1; return 0; }").unwrap_err(),
+            CcError::Parse(1, _)
+        ));
+    }
+
+    #[test]
+    fn a_typed_literal_becomes_a_typed_lit_expression() {
+        let e = first_stmt_expr("uint32_t f() { return 0x80000000; }");
+        assert_eq!(e, Expr::TypedLit(0x8000_0000, CType::UInt, 1));
+        let e = first_stmt_expr("uint32_t f() { return 5u; }");
+        assert_eq!(e, Expr::TypedLit(5, CType::UInt, 1));
+        let e = first_stmt_expr("int f() { return 5; }");
+        assert_eq!(e, Expr::IntLit(5, 1));
+    }
+
+    // ---- do/while and switch ----
+
+    #[test]
+    fn do_while_parses_its_body_and_condition() {
+        let funcs = parse("int f(int n) { do { n--; } while (n > 0); return n; }").unwrap();
+        let Stmt::DoWhile { body, cond, .. } = &funcs[0].body[0] else {
+            panic!("expected do-while, got {:?}", funcs[0].body[0]);
+        };
+        assert_eq!(body.len(), 1);
+        assert!(matches!(cond, Expr::Binary(BinOp::Gt, _, _, _)));
+        // The trailing semicolon is required, and a single-statement body
+        // without braces works too.
+        assert!(parse("int f(int n) { do n--; while (n > 0); return n; }").is_ok());
+        assert!(parse("int f(int n) { do { n--; } while (n > 0) return n; }").is_err());
+    }
+
+    #[test]
+    fn a_switch_groups_consecutive_labels_into_one_arm() {
+        let src = "int f(int x) {\n\
+                    \tswitch (x) {\n\
+                    \t\tcase 1: case 2: return 10;\n\
+                    \t\tcase 3: x++;\n\
+                    \t\tdefault: return 0;\n\
+                    \t}\n\
+                    \treturn x;\n\
+                    }";
+        let funcs = parse(src).unwrap();
+        let Stmt::Switch {
+            scrutinee, arms, ..
+        } = &funcs[0].body[0]
+        else {
+            panic!("expected a switch");
+        };
+        assert_eq!(*scrutinee, Expr::Ident("x".to_string(), 2));
+        assert_eq!(arms.len(), 3);
+        assert_eq!(arms[0].labels.len(), 2);
+        assert!(matches!(
+            arms[0].labels[0],
+            CaseLabel::Case(Expr::IntLit(1, _))
+        ));
+        assert_eq!(arms[0].body.len(), 1);
+        assert_eq!(arms[1].labels.len(), 1);
+        assert_eq!(arms[2].labels, vec![CaseLabel::Default]);
+    }
+
+    #[test]
+    fn a_case_label_may_be_a_constant_expression_or_negative() {
+        let funcs =
+            parse("int f(int x) { switch (x) { case -1: case 2 * 3 + 1: return 1; } return 0; }")
+                .unwrap();
+        let Stmt::Switch { arms, .. } = &funcs[0].body[0] else {
+            panic!("expected a switch");
+        };
+        assert!(matches!(
+            arms[0].labels[0],
+            CaseLabel::Case(Expr::Unary(UnOp::Neg, ..))
+        ));
+        assert!(matches!(
+            arms[0].labels[1],
+            CaseLabel::Case(Expr::Binary(BinOp::Add, ..))
+        ));
+    }
+
+    #[test]
+    fn a_switch_with_an_empty_trailing_label_or_no_arms_parses() {
+        assert!(parse("int f(int x) { switch (x) { case 1: } return 0; }").is_ok());
+        assert!(parse("int f(int x) { switch (x) { } return 0; }").is_ok());
+    }
+
+    #[test]
+    fn a_statement_before_the_first_case_label_is_a_parse_error() {
+        assert!(matches!(
+            parse("int f(int x) { switch (x) { x++; case 1: return 1; } return 0; }").unwrap_err(),
+            CcError::Parse(_, _)
+        ));
+        assert!(matches!(
+            parse("int f(int x) { switch (x) { case 1 return 1; } }").unwrap_err(),
+            CcError::Parse(_, _)
+        ));
+    }
+
+    // ---- declarations: const locals, array initializers, globals, statics ----
+
+    #[test]
+    fn a_const_local_is_accepted_and_the_qualifier_ignored() {
+        let funcs = parse("int f() { const int w = 5; int const v = 6; return w + v; }").unwrap();
+        assert!(matches!(&funcs[0].body[0], Stmt::VarDecl { name, .. } if name == "w"));
+        assert!(matches!(&funcs[0].body[1], Stmt::VarDecl { name, .. } if name == "v"));
+    }
+
+    #[test]
+    fn an_array_initializer_keeps_its_shape() {
+        let funcs = parse("int f() { int a[3] = {1, 2, 3}; return 0; }").unwrap();
+        let Stmt::ArrayDecl { dims, init, .. } = &funcs[0].body[0] else {
+            panic!("expected an array declaration");
+        };
+        assert_eq!(dims, &vec![3]);
+        let Some(Initializer::List(items)) = init else {
+            panic!("expected a list initializer");
+        };
+        assert_eq!(items.len(), 3);
+        assert!(matches!(items[0], Initializer::Expr(Expr::IntLit(1, _))));
+        // Nested braces and a trailing comma.
+        let funcs = parse("int f() { int m[2][2] = {{1, 2}, {3, 4},}; return 0; }").unwrap();
+        let Stmt::ArrayDecl { init, .. } = &funcs[0].body[0] else {
+            panic!("expected an array declaration");
+        };
+        let Some(Initializer::List(rows)) = init else {
+            panic!("expected a list");
+        };
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(&rows[1], Initializer::List(r) if r.len() == 2));
+    }
+
+    #[test]
+    fn an_empty_first_length_is_counted_from_the_initializer() {
+        let dims_of = |src: &str| {
+            let funcs = parse(src).unwrap();
+            let Stmt::ArrayDecl { dims, .. } = &funcs[0].body[0] else {
+                panic!("expected an array declaration");
+            };
+            dims.clone()
+        };
+        assert_eq!(
+            dims_of("int f() { int a[] = {1, 2, 3, 4}; return 0; }"),
+            vec![4]
+        );
+        assert_eq!(dims_of("int f() { int a[] = {}; return 0; }"), vec![0]);
+        // Rows counted from braces; bare values fill rows `inner` at a time.
+        assert_eq!(
+            dims_of("int f() { int m[][3] = {{1, 2, 3}, {4, 5, 6}}; return 0; }"),
+            vec![2, 3]
+        );
+        assert_eq!(
+            dims_of("int f() { int m[][3] = {1, 2, 3, 4, 5}; return 0; }"),
+            vec![2, 3]
+        );
+        assert_eq!(
+            dims_of("int f() { int m[][2] = {1, 2, {3, 4}, 5}; return 0; }"),
+            vec![3, 2]
+        );
+    }
+
+    #[test]
+    fn an_empty_first_length_without_an_initializer_is_a_parse_error() {
+        assert!(matches!(
+            parse("int f() { int a[]; return 0; }").unwrap_err(),
+            CcError::Parse(1, _)
+        ));
+        assert!(matches!(
+            parse("int f() { int a[] = 5; return 0; }").unwrap_err(),
+            CcError::Parse(1, _)
+        ));
+    }
+
+    #[test]
+    fn a_static_local_parses_as_its_own_statement() {
+        let funcs =
+            parse("int f() { static int n = 3; static const int t[2] = {1, 2}; return n; }")
+                .unwrap();
+        let Stmt::StaticLocal(g) = &funcs[0].body[0] else {
+            panic!("expected a static local");
+        };
+        assert_eq!(g.name, "n");
+        assert!(g.dims.is_empty());
+        assert!(matches!(
+            g.init,
+            Some(Initializer::Expr(Expr::IntLit(3, _)))
+        ));
+        let Stmt::StaticLocal(g) = &funcs[0].body[1] else {
+            panic!("expected a static local array");
+        };
+        assert_eq!(g.dims, vec![2]);
+    }
+
+    #[test]
+    fn file_scope_variables_and_functions_parse_together_in_order() {
+        let src = "int g_count;\n\
+                    static const int table[3] = {1, 2, 3};\n\
+                    uint32_t seed = 12345u;\n\
+                    int helper(int x) { return x + g_count; }\n\
+                    uint8_t grid[2][4];\n\
+                    int main() { return helper(1); }";
+        let unit = parse_unit(src).unwrap();
+        let names: Vec<_> = unit.globals.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["g_count", "table", "seed", "grid"]);
+        assert_eq!(unit.globals[1].dims, vec![3]);
+        assert_eq!(unit.globals[3].dims, vec![2, 4]);
+        assert_eq!(unit.globals[3].ty, CType::UInt8);
+        assert!(matches!(
+            unit.globals[2].init,
+            Some(Initializer::Expr(Expr::TypedLit(12345, CType::UInt, _)))
+        ));
+        let fnames: Vec<_> = unit.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(fnames, vec!["helper", "main"]);
+    }
+
+    #[test]
+    fn the_functions_only_entry_point_rejects_file_scope_variables() {
+        let err = parse("int g;\nint main() { return g; }").unwrap_err();
+        assert!(matches!(err, CcError::Parse(1, _)));
     }
 }

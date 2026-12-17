@@ -13,13 +13,25 @@ were. gindema-cc exists to make that drop-in possible for an increasing
 slice of real C, instead.
 
 **v1 scope.** Types: `int` (32-bit signed), `unsigned int`/`uint32_t`
-(32-bit unsigned), `int64_t`/`long` (64-bit signed), `uint64_t` (64-bit
-unsigned), `bool`. All represented as `gindema_vm::Value::Int(i64)`
+(32-bit unsigned), `int64_t`/`long`/`long long` (64-bit signed),
+`uint64_t`/`unsigned long` (64-bit unsigned), `bool`, and the narrow
+integer types `int8_t`/`signed char`, `uint8_t`/`unsigned char`,
+`int16_t`/`short`, `uint16_t`/`unsigned short`. (Plain `char` is
+deliberately not a type: whether it's signed is up to the platform --
+unsigned on ARM, signed on x86 -- so picking one silently would be a
+portability trap.) All represented as `gindema_vm::Value::Int(i64)`
 underneath; width and signedness live entirely in the compiler's own type
-system, not in `gindema-vm`. Control flow: `if`/`else`, `while`, `for`,
-`return`, `break`, `continue` -- standard C semantics. `static`/`inline`/
-`const` are accepted and silently ignored so real function signatures
-tokenize even before the rest of the pipeline understands them.
+system, not in `gindema-vm`. Expressions follow C's real typing rules:
+integer promotions, the usual arithmetic conversions, literal types
+(`5u`, `0x80000000` and `2147483648` each have the type C gives them),
+casts, `?:`, and `bool` usable as a small integer (`count += x > y;`).
+Control flow: `if`/`else`, `while`, `do`/`while`, `for`, `switch` (with
+fallthrough, and `default` anywhere), `return`, `break`, `continue` --
+standard C semantics. `static`/`inline`/`const` are accepted and
+silently ignored on functions and locals so real signatures tokenize
+(`static` on a *variable* does mean something, see below).
+Array declarations take brace initializers, and variables can be
+declared at file scope or `static` inside a function.
 Fixed-size arrays of any scalar type and any number of dimensions
 (`int arr[10];`, `int grid[12][16];`) exist too, backed by `gindema-vm`'s
 global heap and laid out row-major like real C's own flat memory -- the
@@ -110,15 +122,21 @@ two real risks rather than assume them away:
 **Literal handling.** Decimal and `0x`/`0X` hex integer literals only (no
 octal -- a leading-zero sequence like `0123` lexes as plain decimal 123,
 not octal 83 -- and no digit-group separators, unlike `ubel_stratum`'s
-Rust-style `1_000`; neither is real, unqualified C). Any combination of
-`u`/`U`/`l`/`L` suffix characters is stripped and ignored -- width and
-signedness come from the type the literal is used in, decided at codegen
-time, not from the literal's own suffix, so the token only ever carries a
-plain value. Stored as the literal's `i64` bit pattern: one that fits
-`u64` but not `i64` (e.g. `0xFFFFFFFFFFFFFFFF`) round-trips as its
-reinterpreted `i64` pattern, consistent with how `gindema-vm`'s own
-`Value::Int` is reused as unsigned storage for `UDiv`/`URem`. One that
-doesn't fit `u64` at all is a lex error.
+Rust-style `1_000`; neither is real, unqualified C). Each literal gets
+the type C's own rules give it, decided in `tokenize` from the literal's
+text: with no suffix, a decimal literal is `int` if it fits, else `long`;
+a hex literal is `int`, else `unsigned int`, else `long`, else `unsigned
+long`; a `u` suffix makes it `unsigned int` (or `unsigned long` if it
+doesn't fit); `l`/`ll` makes it `long`; `ul`/`lu` `unsigned long`. (`long`
+is pinned to 64 bits like everywhere else.) A plain-`int` literal is a
+`Token::IntLit`; every other is a `Token::TypedLit((value, type))` -- so
+`1u << 31` is the unsigned 2147483648 it is in C, not a signed overflow.
+The value is the literal's `i64` bit pattern: one that fits `u64` but not
+`i64` (e.g. `0xFFFFFFFFFFFFFFFF`, or `14695981039346656037u`) round-trips
+as its reinterpreted pattern, consistent with how `gindema-vm`'s own
+`Value::Int` is reused as unsigned storage for `UDiv`/`URem`. A decimal
+literal with no `u` that doesn't fit `long`, and any literal that doesn't
+fit `u64`, is a lex error.
 
 No character or string literals, and no floating-point literals -- v1 has
 neither a `char` nor a float type.
@@ -221,14 +239,27 @@ functions.
 **Two more flagged additions, same spirit as `void` above** -- added
 because essentially no real C function compiles without them, not
 because they were asked for:
-- Prefix and postfix `++`/`--`, restricted to a bare identifier operand
-  (not extended to an array element -- `arr[i]++` -- even now that arrays
-  exist). Both desugar to the identical `name = name + 1`/
-  `name = name - 1` at parse time -- correct for using either as a bare
-  statement or a `for` loop's step clause (the overwhelmingly common
-  case, and the reason this was added at all: `for (int i = 0; i < n;
-  i++)` has to parse), but loses postfix's real "returns the *old*
-  value" semantics on the rarer `x = i++ + 1` shape.
+- Prefix and postfix `++`/`--` on a variable or an array element, parsed
+  to `Expr::IncDec` with real C value semantics: a postfix form
+  evaluates to the *old* value (`queue[tail++] = x` stores at the old
+  `tail`; an earlier version rewrote `i++` to `i = i + 1` at parse time,
+  which silently stored at the *new* one), a prefix form to the new one.
+  A `for` loop's step clause (`i++`) has to parse, which is why these
+  exist at all.
+- `(type)expr` casts: when the parenthesis holds a type name it's a cast
+  (binding as a unary operator), otherwise ordinary parentheses.
+- `cond ? a : b`, right-associative, below `||` and above assignment.
+- `do`/`while`, and `switch` with `case`/`default` labels directly inside
+  its braces (consecutive labels share one arm; the first thing inside
+  must be a label).
+- Declarations: `const` anywhere it's legal in C is accepted and
+  ignored; an array may have a brace initializer (nested, flat with C's
+  "brace elision", with a trailing comma, or with an empty first length
+  counted from it: `int a[] = {1, 2, 3};`); `static` inside a function
+  is a `Stmt::StaticLocal`; and at file scope a declaration is a function
+  if a `(` follows its name, a variable otherwise (`parse_unit` returns
+  both as a `TranslationUnit`; `parse` stays functions-only and rejects a
+  source with file-scope variables).
 - Compound assignment (`+=` through `>>=`), kept as its own
   `Expr::CompoundAssign` node rather than desugared to
   `lvalue = lvalue OP rhs`: that rewrite would evaluate a side-effecting
@@ -475,14 +506,87 @@ original multi-function design notes) enforced by erroring in
     `a[i = i + 1] = a[i = i + 1] + 5` is left exactly as written (two
     evaluations -- undefined behavior in C, so not compared against gcc).
 
+**The typing model** (`infer_type`, `convert`): every expression has its
+C type -- literals their literal type, `Ident`s their declared type,
+comparisons and `!`/`&&`/`||` `bool`, a unary `-`/`~` its operand's
+*promoted* type, a shift its left operand's promoted type, and any other
+binary operator the *usual arithmetic conversion* of its operands
+(`CType::usual`: promote both -- everything narrower than `int`, and
+`bool`, becomes `int` -- then the higher of `int < unsigned < long <
+unsigned long`, which includes the cases that look odd: `int` with
+`unsigned` is `unsigned`; `unsigned` with 64-bit `long` is `long`).
+Operands are converted to that type before the operator runs
+(`compile_expr_as` -> `convert`), so `-1 < 1u` is false and
+`-1 == 4294967295u` true, exactly as in C; a conversion is a no-op when
+every value of the source type is also a value of the target
+(`CType::fits_in`) or the target is 64 bits wide, and a truncation to the
+target's width otherwise. Narrow types truncate with the same mask / XOR-
+bias identity the 32-bit ones use, parameterized by width
+(`emit_truncate`). `bool` converts *to* an integer as `0`/`1` and *from*
+one as `!= 0`, so it works as a small integer (`c += x > y`) and
+`bool b = 5` is `true`. An earlier version took a binary operator's type
+from "whichever operand's type is known" and never converted operands,
+which gave the wrong answer for any mix of different types.
+Constants are memoized per function (`Codegen::consts`), since each
+narrow truncation needs a couple and the pool is only 64K entries.
+
+**`switch`** (`compile_switch`): the scrutinee is promoted, evaluated
+exactly once into a hidden local, and compared against each `case`
+constant in turn (`const_eval` folds a C integer constant expression --
+literals, casts, operators, `?:` -- with C's own conversion rules, then
+converts it to the scrutinee's promoted type, so `case -1` against an
+`unsigned` scrutinee is 4294967295 and a `case 456` can never match a
+`uint8_t`); a match jumps to that arm, no match to `default` or past the
+switch. Arm bodies are laid out in source order, so a missing `break`
+falls through into the next arm, with `default` allowed anywhere.
+`break` leaves the switch; `continue` still belongs to the enclosing loop
+(`loop_labels` entries are `(Option<continue>, break)`, `None` for a
+switch). A duplicate `case` value, a second `default`, and a non-constant
+label are compile errors.
+
+**Array initializers** (`emit_array_initializer`): `{...}` is flattened
+against the array's dimensions with C's rules -- a braced item fills one
+entry of the current dimension, a run of bare values (brace elision) fills
+inner entries in order -- and each element is converted to the element
+type (`uint8_t a[2] = {300, -1}` is 44, 255). Whatever isn't listed is
+zero: a local array's declaration clears it with a small run-time loop
+first (so one declared inside a loop starts fresh every pass, and an
+array whose every element is listed skips the loop), then stores the
+listed elements.
+
+**Globals and `static` locals**: file-scope variables, and every `static`
+local found anywhere in a function (`collect_statics`; they're visible
+function-wide here, not just in the declaring block), get fixed heap
+regions allocated *before* any function's own arrays, so their addresses
+are compile-time constants -- a global array's `ArrayInfo` has
+`global_addr: Some(addr)` and an access loads that constant instead of a
+local slot, a global scalar is a load/store at its address (`VarRef`).
+Name lookup tries locals and local arrays first, then globals, so a local
+shadows a global as in C. Initializers run once at program start: the
+program's first instruction jumps to an init block placed after every
+function, which runs each initializer (compiled as ordinary expressions
+in a context with no locals, so only constants work) and then jumps on to
+the entry function; with no initializers there is no init block and the
+program starts exactly as it did before. The entry function's own
+parameter slots are untouched by it. An uninitialized global is zero, as
+in C.
+
+**`++`/`--`** (`compile_inc_dec`): a prefix form is `x += 1`. A postfix form
+reads the old value into a hidden temporary, assigns `temp +/- 1`, and
+leaves the temporary as its value; when the value is discarded (a
+statement, a `for` step) it compiles as the cheaper prefix form
+(`compile_for_effect`). Subscripts are stabilized once, the same as for
+compound assignment, so `a[i = i + 1]++` bumps `i` once. The result wraps
+in the variable's own type (`uint8_t u = 255; u++;` is 0).
+
 **Also not yet supported, honestly, not silently:** block-scoped
 shadowing (one flat name table per function -- a nested redeclaration
 shadows for the rest of the function rather than being restored once the
-block ends); mixed-type arithmetic promotion (a binary op's type is
-whichever operand's type is known, with no modeling of C's real
-usual-arithmetic-conversion rules between two *different* known types);
-`++`/`--` on an array element; an array initializer list; a
-non-literal array length.
+block ends); any preprocessing (`#define`, `enum`, `#if` -- `#` lines are
+skipped), which also means an array length can't be spelled with a named
+constant, and a dimension must still be a bare literal; `sizeof`;
+floating point; plain `char`; structs and general pointers; `goto`;
+function pointers.
 
 **Verified (this sandbox):** 49/49 tests (lexer+types+parser+codegen
 combined: 34 + 15 new), covering simple arithmetic, `if`/`else` chains
@@ -628,3 +732,34 @@ deliberately broken variant: dropping the row stride fails `rows` (0/7),
 a wrong base address fails the multi-array programs, disabling hoisting
 fails the side-effect program (1/8), and the old call ordering fails
 `clobber` (0/7).
+
+**Verified (this sandbox), the "missing features" batch** (typed literals,
+narrow types, C's conversion rules, casts, `?:`, `do`/`while`, `switch`,
+`++`/`--` as real expressions, array initializers, globals, `static`
+locals): 201/201 gindema-cc tests (up from 125) and 521 across the
+workspace, all of the earlier ones still passing on the new typing model.
+New tests cover the lexer's literal typing (every suffix and radix
+combination, the too-big cases and the error), every new type spelling
+(and plain `char` being rejected), `promote`/`usual`/`fits_in`, narrow
+truncation against the host's own casts, and for each feature its parse
+shape and run-time behavior including the edge cases C is known for (the
+`-1 < 1u` family, `int8_t` wraparound, `case -1` on an unsigned scrutinee,
+the scrutinee evaluated once, `continue` inside a `switch` inside a loop,
+a local initializer re-running and re-clearing each pass, a global
+initialized before the entry function, a `static` persisting across calls,
+postfix returning the old value, and each class of malformed input as a
+clean compile error). Mutation-checked.
+
+**Real cross-check against gcc 13.3.0, same batch:** 514/514 identical
+(the earlier 116 plus 398 new) across eighteen programs. The seven new
+ones: narrow types, promotions and mixed signedness (77 inputs); casts,
+`?:`, and `bool` as an integer (80); `do`/`while` with `switch`
+fallthrough, `default` in the middle and `continue` (10); array
+initializers, file-scope globals and `static` locals including 2D
+(8); `q[tail++] = x` and `++`/`--` old-versus-new values on variables and
+elements (6); `int`/`uint32_t`/`int64_t` mixed division, modulo, shifts
+and comparisons (210); and literal typing (7). The harness fails against
+each of five deliberately broken variants -- a wrong `uint8_t` mask (150
+mismatches), no integer promotion (77), postfix returning the new value
+(6), `switch` arms that never fall through (10), and global initializers
+skipped (8) -- so the passes are not vacuous.

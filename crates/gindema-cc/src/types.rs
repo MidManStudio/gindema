@@ -19,6 +19,14 @@ use crate::lexer::Token;
 /// expression's type (see [`crate::ast::Function::return_ty`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CType {
+    /// `int8_t` / `signed char` -- 8-bit signed.
+    Int8,
+    /// `uint8_t` / `unsigned char` -- 8-bit unsigned.
+    UInt8,
+    /// `int16_t` / `short` -- 16-bit signed.
+    Int16,
+    /// `uint16_t` / `unsigned short` -- 16-bit unsigned.
+    UInt16,
     /// `int` -- 32-bit signed.
     Int,
     /// `unsigned`, `unsigned int`, or `uint32_t` -- 32-bit unsigned.
@@ -51,6 +59,10 @@ impl CType {
     /// `UInt`).
     pub fn c_name(self) -> &'static str {
         match self {
+            Self::Int8 => "int8_t",
+            Self::UInt8 => "uint8_t",
+            Self::Int16 => "int16_t",
+            Self::UInt16 => "uint16_t",
             Self::Int => "int",
             Self::UInt => "uint32_t",
             Self::Long => "int64_t",
@@ -66,21 +78,92 @@ impl CType {
         !matches!(self, Self::Void)
     }
 
-    /// Whether this type's arithmetic wraps/truncates to 32 bits
-    /// (`Int`/`UInt`) or uses the full 64 bits `gindema_vm::Value::Int`
-    /// already stores (`Long`/`ULong`). Codegen uses this to decide
-    /// whether a 32-bit value needs truncating after an operation; not yet
-    /// used by anything (no codegen exists yet).
+    /// Whether this is exactly `Int` or `UInt` -- the two 32-bit types
+    /// that arithmetic results (after integer promotion, see
+    /// [`CType::promote`]) can have and that need truncating back to 32
+    /// bits afterwards. `Long`/`ULong` already use the full 64 bits
+    /// `gindema_vm::Value::Int` stores.
     pub const fn is_32_bit(self) -> bool {
         matches!(self, Self::Int | Self::UInt)
     }
 
-    /// Whether this type's arithmetic is unsigned (`UInt`/`ULong`) --
-    /// codegen uses this to decide between `Div`/`Lt` and the unsigned
-    /// `UDiv`/(planned unsigned-comparison bit trick) forms. Not yet used
-    /// by anything (no codegen exists yet).
+    /// Whether a value of this type needs truncating to stay canonical
+    /// after something that could have produced an out-of-range `i64`
+    /// (arithmetic, a conversion from a wider or differently-signed
+    /// type): every integer type narrower than 64 bits.
+    pub const fn needs_truncate(self) -> bool {
+        matches!(
+            self,
+            Self::Int8 | Self::UInt8 | Self::Int16 | Self::UInt16 | Self::Int | Self::UInt
+        )
+    }
+
+    /// Whether this type is unsigned -- codegen uses this to decide
+    /// between `Div`/`Lt` and the unsigned forms.
     pub const fn is_unsigned(self) -> bool {
-        matches!(self, Self::UInt | Self::ULong)
+        matches!(self, Self::UInt8 | Self::UInt16 | Self::UInt | Self::ULong)
+    }
+
+    /// The width in bits of an integer type's values (`0` for
+    /// `Bool`/`Void`, which aren't sized integer types here).
+    pub const fn bits(self) -> u32 {
+        match self {
+            Self::Int8 | Self::UInt8 => 8,
+            Self::Int16 | Self::UInt16 => 16,
+            Self::Int | Self::UInt => 32,
+            Self::Long | Self::ULong => 64,
+            Self::Bool | Self::Void => 0,
+        }
+    }
+
+    /// C's integer promotion: anything narrower than `int` (and `bool`)
+    /// is promoted to `int` before taking part in arithmetic. Every
+    /// value of `int8_t`/`uint8_t`/`int16_t`/`uint16_t` fits in an `int`,
+    /// so this never changes a value -- only the type arithmetic on it
+    /// is carried out in.
+    pub const fn promote(self) -> Self {
+        match self {
+            Self::Int8 | Self::UInt8 | Self::Int16 | Self::UInt16 | Self::Bool => Self::Int,
+            other => other,
+        }
+    }
+
+    /// The type C's *usual arithmetic conversions* give a binary
+    /// operator's operands: both are promoted, then converted to
+    /// whichever has the higher rank. With only these four types left
+    /// after promotion, "higher rank" is exactly the order `int <
+    /// unsigned int < long < unsigned long` -- including the cases that
+    /// look odd (`int` with `unsigned` is `unsigned`; `unsigned` with
+    /// 64-bit `long` is `long`, since it can represent every `unsigned`
+    /// value).
+    pub const fn usual(a: Self, b: Self) -> Self {
+        let (pa, pb) = (a.promote(), b.promote());
+        if pa.rank() >= pb.rank() {
+            pa
+        } else {
+            pb
+        }
+    }
+
+    const fn rank(self) -> u8 {
+        match self {
+            Self::UInt => 1,
+            Self::Long => 2,
+            Self::ULong => 3,
+            _ => 0,
+        }
+    }
+
+    /// Whether every value of `self` is also a value of `to`, so a
+    /// conversion from `self` to `to` can't change it (no truncation
+    /// needed). Only meaningful for the integer types.
+    pub const fn fits_in(self, to: Self) -> bool {
+        let (fb, tb) = (self.bits(), to.bits());
+        if self.is_unsigned() {
+            tb > fb || (tb == fb && to.is_unsigned())
+        } else {
+            !to.is_unsigned() && tb >= fb
+        }
     }
 
     /// Truncates a raw `i64` to the width this type actually has, as a
@@ -98,6 +181,10 @@ impl CType {
     /// meaning, not different storage.
     pub const fn truncate(self, value: i64) -> i64 {
         match self {
+            Self::Int8 => (value as i8) as i64,
+            Self::UInt8 => (value as u8) as i64,
+            Self::Int16 => (value as i16) as i64,
+            Self::UInt16 => (value as u16) as i64,
             Self::Int => (value as i32) as i64,
             Self::UInt => (value as u32) as i64,
             Self::Long | Self::ULong | Self::Bool | Self::Void => value,
@@ -115,30 +202,85 @@ impl CType {
     /// nothing) if `tokens` doesn't start with a type name at all -- the
     /// caller decides whether that's an error.
     pub fn parse(tokens: &mut &[(Token, usize)]) -> Option<Self> {
-        let (first, _) = tokens.first()?;
-        let ty = match first {
-            Token::Int => Self::Int,
-            Token::Long => Self::Long,
-            Token::Bool => Self::Bool,
-            Token::Unsigned => {
-                *tokens = &tokens[1..];
-                // `unsigned int` and bare `unsigned` mean the same type;
-                // consume the optional `int` and return early (the single
-                // advance below would double-consume otherwise).
-                if matches!(tokens.first(), Some((Token::Int, _))) {
-                    *tokens = &tokens[1..];
-                }
-                return Some(Self::UInt);
+        // Looks at the token `n` places ahead as an identifier's text.
+        fn ident_at(tokens: &[(Token, usize)], n: usize) -> Option<&str> {
+            match tokens.get(n) {
+                Some((Token::Ident(name), _)) => Some(name.as_str()),
+                _ => None,
             }
+        }
+        fn is_tok(tokens: &[(Token, usize)], n: usize, want: &Token) -> bool {
+            matches!(tokens.get(n), Some((t, _)) if t == want)
+        }
+        let (first, _) = tokens.first()?;
+        let (ty, consumed) = match first {
+            Token::Int => (Self::Int, 1),
+            // `long`, `long int`, `long long`, `long long int` -- all
+            // pinned to 64 bits here (see `CType::Long`).
+            Token::Long => {
+                let mut n = 1;
+                if is_tok(tokens, n, &Token::Long) {
+                    n += 1;
+                }
+                if is_tok(tokens, n, &Token::Int) {
+                    n += 1;
+                }
+                (Self::Long, n)
+            }
+            Token::Bool => (Self::Bool, 1),
+            // `unsigned`, `unsigned int`, `unsigned char`, `unsigned
+            // short [int]`, `unsigned long [long] [int]`.
+            Token::Unsigned => match ident_at(tokens, 1) {
+                Some("char") => (Self::UInt8, 2),
+                Some("short") => (
+                    Self::UInt16,
+                    if is_tok(tokens, 2, &Token::Int) { 3 } else { 2 },
+                ),
+                _ if is_tok(tokens, 1, &Token::Long) => {
+                    let mut n = 2;
+                    if is_tok(tokens, n, &Token::Long) {
+                        n += 1;
+                    }
+                    if is_tok(tokens, n, &Token::Int) {
+                        n += 1;
+                    }
+                    (Self::ULong, n)
+                }
+                _ if is_tok(tokens, 1, &Token::Int) => (Self::UInt, 2),
+                _ => (Self::UInt, 1),
+            },
             Token::Ident(name) => match name.as_str() {
-                "uint32_t" => Self::UInt,
-                "int64_t" => Self::Long,
-                "uint64_t" => Self::ULong,
+                "uint32_t" => (Self::UInt, 1),
+                "int32_t" => (Self::Int, 1),
+                "int64_t" => (Self::Long, 1),
+                "uint64_t" => (Self::ULong, 1),
+                "int8_t" => (Self::Int8, 1),
+                "uint8_t" => (Self::UInt8, 1),
+                "int16_t" => (Self::Int16, 1),
+                "uint16_t" => (Self::UInt16, 1),
+                // `short`, `short int`; `signed`, `signed int`,
+                // `signed char`, `signed short`. (Plain `char` is
+                // deliberately NOT a type: whether it's signed is up to
+                // the platform -- unsigned on ARM, signed on x86 -- so
+                // silently picking one would be a portability trap.)
+                "short" => (
+                    Self::Int16,
+                    if is_tok(tokens, 1, &Token::Int) { 2 } else { 1 },
+                ),
+                "signed" => match ident_at(tokens, 1) {
+                    Some("char") => (Self::Int8, 2),
+                    Some("short") => (
+                        Self::Int16,
+                        if is_tok(tokens, 2, &Token::Int) { 3 } else { 2 },
+                    ),
+                    _ if is_tok(tokens, 1, &Token::Int) => (Self::Int, 2),
+                    _ => (Self::Int, 1),
+                },
                 _ => return None,
             },
             _ => return None,
         };
-        *tokens = &tokens[1..];
+        *tokens = &tokens[consumed..];
         Some(ty)
     }
 }
@@ -267,5 +409,128 @@ mod tests {
         assert_eq!(CType::ULong.c_name(), "uint64_t");
         assert_eq!(CType::Bool.c_name(), "bool");
         assert_eq!(CType::Void.c_name(), "void");
+    }
+    #[test]
+    fn parses_the_narrow_and_alternative_spellings() {
+        for (src, expected) in [
+            ("int8_t", CType::Int8),
+            ("uint8_t", CType::UInt8),
+            ("int16_t", CType::Int16),
+            ("uint16_t", CType::UInt16),
+            ("int32_t", CType::Int),
+            ("unsigned char", CType::UInt8),
+            ("signed char", CType::Int8),
+            ("short", CType::Int16),
+            ("short int", CType::Int16),
+            ("signed short", CType::Int16),
+            ("unsigned short", CType::UInt16),
+            ("unsigned short int", CType::UInt16),
+            ("signed", CType::Int),
+            ("signed int", CType::Int),
+            ("long int", CType::Long),
+            ("long long", CType::Long),
+            ("long long int", CType::Long),
+            ("unsigned long", CType::ULong),
+            ("unsigned long long", CType::ULong),
+            ("unsigned long long int", CType::ULong),
+        ] {
+            let tokens = lex(src);
+            let mut rest = tokens.as_slice();
+            assert_eq!(CType::parse(&mut rest), Some(expected), "parsing '{src}'");
+            assert!(rest.is_empty(), "'{src}' should consume every token");
+        }
+    }
+
+    #[test]
+    fn plain_char_is_deliberately_not_a_type() {
+        // Signed on x86, unsigned on ARM: picking one silently would be a
+        // portability trap.
+        let tokens = lex("char");
+        let mut rest = tokens.as_slice();
+        assert_eq!(CType::parse(&mut rest), None);
+        assert_eq!(rest.len(), 1, "nothing consumed on failure");
+    }
+
+    #[test]
+    fn promotion_widens_everything_narrower_than_int_to_int() {
+        for ty in [
+            CType::Int8,
+            CType::UInt8,
+            CType::Int16,
+            CType::UInt16,
+            CType::Bool,
+        ] {
+            assert_eq!(ty.promote(), CType::Int, "{ty:?}");
+        }
+        for ty in [CType::Int, CType::UInt, CType::Long, CType::ULong] {
+            assert_eq!(ty.promote(), ty, "{ty:?}");
+        }
+    }
+
+    #[test]
+    fn the_usual_arithmetic_conversions_pick_cs_common_type() {
+        use CType::*;
+        for (a, b, want) in [
+            (Int, Int, Int),
+            (Int, UInt, UInt),
+            (UInt, Int, UInt),
+            (Int, Long, Long),
+            (Int, ULong, ULong),
+            // 64-bit `long` can represent every `unsigned int`, so it wins.
+            (UInt, Long, Long),
+            (UInt, ULong, ULong),
+            (Long, ULong, ULong),
+            // Narrow types promote to int first, so mixing two of them
+            // (even unsigned ones) is plain `int` arithmetic.
+            (UInt8, UInt8, Int),
+            (UInt16, Int8, Int),
+            (UInt8, UInt, UInt),
+            (Int16, Long, Long),
+            (Bool, Bool, Int),
+        ] {
+            assert_eq!(CType::usual(a, b), want, "usual({a:?}, {b:?})");
+            assert_eq!(CType::usual(b, a), want, "usual({b:?}, {a:?}) (symmetric)");
+        }
+    }
+
+    #[test]
+    fn fits_in_is_exactly_value_range_containment() {
+        use CType::*;
+        for (from, to, want) in [
+            (UInt8, Int8, false),
+            (UInt8, Int16, true),
+            (UInt8, UInt8, true),
+            (Int8, UInt8, false),
+            (Int8, Int16, true),
+            (Int8, Int, true),
+            (UInt16, Int, true),
+            (UInt16, Int16, false),
+            (UInt, Int, false),
+            (Int, UInt, false),
+            (Int, Int, true),
+            (UInt, UInt, true),
+        ] {
+            assert_eq!(from.fits_in(to), want, "{from:?}.fits_in({to:?})");
+        }
+    }
+
+    #[test]
+    fn narrow_truncation_wraps_like_the_c_types() {
+        for raw in [
+            -70000i64, -129, -128, -1, 0, 1, 127, 128, 255, 256, 65535, 65536, 70000,
+        ] {
+            assert_eq!(CType::UInt8.truncate(raw), i64::from(raw as u8), "u8 {raw}");
+            assert_eq!(CType::Int8.truncate(raw), i64::from(raw as i8), "i8 {raw}");
+            assert_eq!(
+                CType::UInt16.truncate(raw),
+                i64::from(raw as u16),
+                "u16 {raw}"
+            );
+            assert_eq!(
+                CType::Int16.truncate(raw),
+                i64::from(raw as i16),
+                "i16 {raw}"
+            );
+        }
     }
 }

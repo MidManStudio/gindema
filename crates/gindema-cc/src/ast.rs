@@ -103,9 +103,15 @@ pub enum BinOp {
 /// An expression, tagged with the line it started on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
-    /// An integer literal, already as the `i64` [`crate::lexer::Token::IntLit`]
+    /// An integer literal whose C type is plain `int` (no suffix, fits an
+    /// `i32`), already as the `i64` [`crate::lexer::Token::IntLit`]
     /// carried.
     IntLit(i64, usize),
+    /// An integer literal of any other type -- a `u`/`l` suffix, or a
+    /// value too big for `int` -- with the type C's rules gave it (see
+    /// [`crate::lexer::Token::TypedLit`]). The value is the `i64` bit
+    /// pattern.
+    TypedLit(i64, CType, usize),
     /// `true` or `false`.
     BoolLit(bool, usize),
     /// A variable reference.
@@ -131,6 +137,15 @@ pub enum Expr {
     /// in real C, `a[i = i + 1] += 5` evaluates the subscript once.
     /// Codegen is what honors that (see `docs/gindema-cc.md`).
     CompoundAssign(Lvalue, BinOp, Box<Expr>, usize),
+    /// `++x`, `--x`, `x++`, `x--`, on a variable or an array element:
+    /// `(target, is_increment, is_prefix, line)`. A prefix form evaluates
+    /// to the *new* value, a postfix form to the *old* one -- which is
+    /// what makes `queue[tail++] = x` store at the old `tail`.
+    IncDec(Lvalue, bool, bool, usize),
+    /// `(type)expr` -- an explicit conversion.
+    Cast(CType, Box<Expr>, usize),
+    /// `cond ? then : else`. Only the chosen branch is evaluated.
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>, usize),
     /// `name(args...)` -- a call to another function in the same
     /// compiled unit. No recursion (matches `gindema-vm`'s flat shared
     /// locals -- see `docs/gindema-vm.md`), enforced by codegen, not here.
@@ -143,6 +158,10 @@ impl Expr {
     pub fn line(&self) -> usize {
         match self {
             Self::IntLit(_, line)
+            | Self::TypedLit(_, _, line)
+            | Self::Cast(_, _, line)
+            | Self::IncDec(_, _, _, line)
+            | Self::Ternary(_, _, _, line)
             | Self::BoolLit(_, line)
             | Self::Ident(_, line)
             | Self::Unary(_, _, line)
@@ -197,6 +216,10 @@ pub enum Stmt {
         /// row-major order, the same as real C: `m[y][x]` is element
         /// `y * 4 + x` of the underlying flat storage.
         dims: Vec<u32>,
+        /// `= { ... }`, if present. Whatever it doesn't list is zero. A
+        /// missing first length (`int a[] = {1, 2, 3};`) is already
+        /// filled into `dims` by the parser, counted from this list.
+        init: Option<Initializer>,
         /// 1-based source line.
         line: usize,
     },
@@ -240,6 +263,32 @@ pub enum Stmt {
         /// 1-based source line.
         line: usize,
     },
+    /// `do body while (cond);` -- the body runs once before the first
+    /// check.
+    DoWhile {
+        /// The loop body.
+        body: Vec<Stmt>,
+        /// The condition, checked after each pass.
+        cond: Expr,
+        /// 1-based source line.
+        line: usize,
+    },
+    /// `switch (scrutinee) { case A: ... default: ... }`. Arms are in
+    /// source order and fall through into the next one unless a `break`
+    /// leaves the switch, exactly like C.
+    Switch {
+        /// The value being switched on.
+        scrutinee: Expr,
+        /// The arms, in source order.
+        arms: Vec<SwitchArm>,
+        /// 1-based source line.
+        line: usize,
+    },
+    /// `static T name ...;` inside a function: storage that lives for the
+    /// whole program (so it keeps its value between calls) but is only
+    /// visible in the function that declares it. Initialized once, at
+    /// program start, never again.
+    StaticLocal(Global),
     /// `return;` or `return value;`. `value` is `None` only when the
     /// enclosing function's return type is `void`; the parser only
     /// enforces the grammar (0 or 1 expression), not that match --
@@ -257,16 +306,78 @@ impl Stmt {
     pub fn line(&self) -> usize {
         match self {
             Self::Expr(e) => e.line(),
+            Self::StaticLocal(g) => g.line,
             Self::VarDecl { line, .. }
             | Self::ArrayDecl { line, .. }
             | Self::If { line, .. }
             | Self::While { line, .. }
+            | Self::DoWhile { line, .. }
+            | Self::Switch { line, .. }
             | Self::For { line, .. }
             | Self::Return(_, line)
             | Self::Break(line)
             | Self::Continue(line) => *line,
         }
     }
+}
+
+/// A brace initializer: `{1, 2, 3}`, `{{1, 2}, {3, 4}}`, or just an
+/// expression where one element goes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Initializer {
+    /// One element's value.
+    Expr(Expr),
+    /// A brace-enclosed list, whose items are themselves initializers (a
+    /// nested list for a row of a multi-dimensional array).
+    List(Vec<Initializer>),
+}
+
+/// One `case`/`default` label of a `switch`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaseLabel {
+    /// `case constant:`.
+    Case(Expr),
+    /// `default:`.
+    Default,
+}
+
+/// One run of statements in a `switch` body together with every label in
+/// front of it (`case 1: case 2: stmts` is one arm with two labels).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchArm {
+    /// The labels that jump here.
+    pub labels: Vec<CaseLabel>,
+    /// The statements that run, then fall through into the next arm
+    /// unless they `break`.
+    pub body: Vec<Stmt>,
+}
+
+/// A variable declared outside any function, or with `static` inside one:
+/// storage that lives for the whole program.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Global {
+    /// The variable's name.
+    pub name: String,
+    /// The element type (for an array) or the variable's own type.
+    pub ty: CType,
+    /// Empty for a scalar; every dimension's length, outermost first, for
+    /// an array.
+    pub dims: Vec<u32>,
+    /// The initializer. Without one the variable starts as zero, like any
+    /// C static.
+    pub init: Option<Initializer>,
+    /// 1-based source line.
+    pub line: usize,
+}
+
+/// A whole source file: its global variables and its functions, both in
+/// source order.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TranslationUnit {
+    /// Variables declared at file scope.
+    pub globals: Vec<Global>,
+    /// The functions.
+    pub functions: Vec<Function>,
 }
 
 /// One function parameter.

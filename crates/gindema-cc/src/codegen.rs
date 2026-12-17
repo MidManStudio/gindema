@@ -63,18 +63,22 @@
 //!   flat locals); redeclaring a name inside a nested block shadows it
 //!   for the rest of the function rather than correctly restoring the
 //!   outer declaration once the block ends.
-//! - **Mixed-type arithmetic promotion.** A binary operator's type is
-//!   whichever operand's type is known (an untyped integer literal takes
-//!   the other side's type, or `Int` if both sides are literals); there's
-//!   no modeling of C's actual usual-arithmetic-conversion rules for two
-//!   *different* known types (`int` vs `long`, say) in the same
-//!   expression yet.
+//! - **Preprocessing.** `#` lines are skipped, not interpreted: no
+//!   `#define` constants (so an array length can't be spelled with a
+//!   macro), no `enum`, no `#if`.
+//! - **`sizeof`, floating point, `char`, structs, general pointers,
+//!   `goto`, function pointers.**
+//! - **A non-literal array length.** (An initializer or a `case` label
+//!   can be any integer constant expression -- see `const_eval` -- but a
+//!   dimension must still be a bare literal.)
 
 use std::collections::HashMap;
 
 use gindema_vm::{LabelId, Program, ProgramBuilder, Value};
 
-use crate::ast::{BinOp, Expr, Function, Lvalue, Stmt, UnOp};
+use crate::ast::{
+    BinOp, CaseLabel, Expr, Function, Global, Initializer, Lvalue, Stmt, SwitchArm, UnOp,
+};
 use crate::error::CcError;
 use crate::types::CType;
 
@@ -96,8 +100,8 @@ const MAX_LOCALS: u8 = u8::MAX;
 /// "the last function is the entry point, and a function may only call
 /// one defined earlier in the file" means for multi-function source.
 pub fn compile(source: &str) -> Result<Program, CcError> {
-    let functions = crate::parser::parse(source)?;
-    compile_program(&functions)
+    let unit = crate::parser::parse_unit(source)?;
+    compile_unit(&unit.globals, &unit.functions)
 }
 
 /// Compiles one, self-contained [`Function`] into a runnable
@@ -158,6 +162,14 @@ pub fn compile_function(f: &Function) -> Result<Program, CcError> {
 /// wherever the general counter is by the time its body is compiled, not
 /// necessarily right after its own parameters.
 pub fn compile_program(functions: &[Function]) -> Result<Program, CcError> {
+    compile_unit(&[], functions)
+}
+
+/// [`compile_program`] plus file-scope variables: `globals` (and every
+/// `static` local found inside `functions`) get fixed regions of the
+/// heap, allocated before any function's own arrays, and any initializers
+/// they have run once, at program start, before the entry function does.
+pub fn compile_unit(globals: &[Global], functions: &[Function]) -> Result<Program, CcError> {
     if functions.is_empty() {
         return Err(CcError::Parse(1, "no function to compile".to_string()));
     }
@@ -181,7 +193,55 @@ pub fn compile_program(functions: &[Function]) -> Result<Program, CcError> {
     // once that one fell off its own end, rather than stopping at the
     // real entry function (which isn't first in the stream here -- it's
     // compiled last, see the doc comment above).
-    builder.jump(labels[entry_idx]);
+
+    // File-scope variables and every function's `static` locals get their
+    // heap regions up front, before any function's own arrays do, so
+    // their addresses are fixed constants for the whole program.
+    let mut next_heap_slot: u32 = 0;
+    let mut global_table: HashMap<String, GlobalInfo> = HashMap::new();
+    let mut init_jobs: Vec<InitJob> = Vec::new();
+    for g in globals {
+        if global_table.contains_key(&g.name) {
+            return Err(CcError::Parse(
+                g.line,
+                format!("duplicate global variable '{}'", g.name),
+            ));
+        }
+        let info = allocate_global(g, &mut next_heap_slot)?;
+        if let Some(init) = &g.init {
+            init_jobs.push(InitJob {
+                info: info.clone(),
+                init,
+                line: g.line,
+            });
+        }
+        global_table.insert(g.name.clone(), info);
+    }
+    let mut function_statics: Vec<HashMap<String, GlobalInfo>> = Vec::new();
+    for f in functions {
+        let mut found = Vec::new();
+        collect_statics(&f.body, &mut found);
+        let mut table = HashMap::new();
+        for g in found {
+            let info = allocate_global(g, &mut next_heap_slot)?;
+            if let Some(init) = &g.init {
+                init_jobs.push(InitJob {
+                    info: info.clone(),
+                    init,
+                    line: g.line,
+                });
+            }
+            table.insert(g.name.clone(), info);
+        }
+        function_statics.push(table);
+    }
+    // Only created (and later placed) if there's anything to initialize.
+    let init_label = if init_jobs.is_empty() {
+        None
+    } else {
+        Some(builder.new_label())
+    };
+    builder.jump(init_label.unwrap_or(labels[entry_idx]));
 
     let entry = &functions[entry_idx];
     // The host can only hand the entry function scalar arguments (see
@@ -210,7 +270,6 @@ pub fn compile_program(functions: &[Function]) -> Result<Program, CcError> {
     }
 
     let mut functions_info: HashMap<String, FunctionInfo> = HashMap::new();
-    let mut next_heap_slot: u32 = 0;
     for (i, f) in functions.iter().enumerate() {
         let is_entry = i == entry_idx;
         builder.place_label(labels[i]);
@@ -251,22 +310,25 @@ pub fn compile_program(functions: &[Function]) -> Result<Program, CcError> {
                             elem_ty: p.ty,
                             dims,
                             outer_len_known: false,
+                            global_addr: None,
                         },
                     );
                 }
             }
         }
 
+        let mut visible_globals = global_table.clone();
+        visible_globals.extend(function_statics[i].clone());
         let mut cg = Codegen {
             builder: &mut builder,
             locals,
             next_slot,
             arrays,
+            globals: visible_globals,
             next_heap_slot,
             return_ty: f.return_ty,
             loop_labels: Vec::new(),
-            mask32: None,
-            sign_bit32: None,
+            consts: HashMap::new(),
             sign_bit64: None,
             is_entry,
             functions: &functions_info,
@@ -281,7 +343,7 @@ pub fn compile_program(functions: &[Function]) -> Result<Program, CcError> {
             // canonical truncated/sign-extended form.
             // (An array parameter's slot holds an address, not an element
             // value -- truncating it as if it were one would be wrong.)
-            if p.array_inner_dims.is_none() && p.ty.is_32_bit() {
+            if p.array_inner_dims.is_none() && p.ty.needs_truncate() {
                 cg.builder.load_local(slot);
                 cg.emit_truncate(p.ty)?;
                 cg.builder.store_local(slot);
@@ -322,6 +384,33 @@ pub fn compile_program(functions: &[Function]) -> Result<Program, CcError> {
         );
     }
 
+    // Global initializers run once, before the entry function: the
+    // program's first instruction jumps here, and this ends by jumping on
+    // to the entry function. Their code can only name things that are
+    // constants, since no function's locals exist yet.
+    if let Some(init_label) = init_label {
+        builder.place_label(init_label);
+        let mut cg = Codegen {
+            builder: &mut builder,
+            locals: HashMap::new(),
+            next_slot,
+            arrays: HashMap::new(),
+            globals: HashMap::new(),
+            next_heap_slot,
+            return_ty: CType::Void,
+            loop_labels: Vec::new(),
+            consts: HashMap::new(),
+            sign_bit64: None,
+            is_entry: false,
+            functions: &functions_info,
+        };
+        for job in &init_jobs {
+            cg.emit_global_init(job)?;
+        }
+        next_heap_slot = cg.next_heap_slot;
+        cg.builder.jump(labels[entry_idx]);
+    }
+
     // The total heap every declared array across every function ended up
     // using -- `0` (the default already) if none declared any.
     builder.with_heap(next_heap_slot);
@@ -347,6 +436,79 @@ struct FunctionInfo {
     return_ty: CType,
 }
 
+/// A global (or `static` local) with an initializer, queued to run at
+/// program start.
+struct InitJob<'a> {
+    info: GlobalInfo,
+    init: &'a Initializer,
+    line: usize,
+}
+
+/// Reserves heap space for one global / `static` local and describes it.
+fn allocate_global(g: &Global, next_heap: &mut u32) -> Result<GlobalInfo, CcError> {
+    let overflow = || {
+        CcError::Parse(
+            g.line,
+            format!("'{}' overflows the heap's address space", g.name),
+        )
+    };
+    let total = g
+        .dims
+        .iter()
+        .try_fold(1u32, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(overflow)?;
+    let base = *next_heap;
+    *next_heap = next_heap.checked_add(total).ok_or_else(overflow)?;
+    Ok(if g.dims.is_empty() {
+        GlobalInfo::Scalar {
+            addr: base,
+            ty: g.ty,
+        }
+    } else {
+        GlobalInfo::Array(ArrayInfo {
+            base_addr_slot: 0,
+            elem_ty: g.ty,
+            dims: g.dims.clone(),
+            outer_len_known: true,
+            global_addr: Some(base),
+        })
+    })
+}
+
+/// Every `static` local declared anywhere in `stmts`, however deeply
+/// nested. (They're all visible function-wide here, not just in the block
+/// that declares them.)
+fn collect_statics<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a Global>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::StaticLocal(g) => out.push(g),
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_statics(then_branch, out);
+                if let Some(e) = else_branch {
+                    collect_statics(e, out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => collect_statics(body, out),
+            Stmt::For { init, body, .. } => {
+                if let Some(i) = init {
+                    collect_statics(std::slice::from_ref(i.as_ref()), out);
+                }
+                collect_statics(body, out);
+            }
+            Stmt::Switch { arms, .. } => {
+                for arm in arms {
+                    collect_statics(&arm.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// One declared array's layout: a fixed region of `gindema-vm`'s global
 /// heap holding its elements, and the local slot (holding that region's
 /// base address, as a plain `Int`) the array's *name* actually resolves
@@ -367,12 +529,35 @@ struct FunctionInfo {
 /// so the one thing that changes is that literal subscripts on that
 /// dimension aren't bounds-checked -- there's nothing to check them
 /// against.
+///
+/// A *global* array (file scope, or a `static` local) has no local slot
+/// holding its address at all: its heap region is fixed for the whole
+/// program, so `global_addr` is `Some(address)` and an access loads that
+/// address as a constant instead. (`base_addr_slot` is unused then.)
 #[derive(Debug, Clone)]
 struct ArrayInfo {
     base_addr_slot: u8,
     elem_ty: CType,
     dims: Vec<u32>,
     outer_len_known: bool,
+    global_addr: Option<u32>,
+}
+
+/// Where a scalar variable lives: a local slot, or a fixed address in the
+/// global heap (a file-scope variable, or a `static` local).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum VarRef {
+    Local(u8),
+    Global(u32),
+}
+
+/// A variable with whole-program lifetime: a file-scope variable or a
+/// `static` local (visible only in its own function, but stored like a
+/// global).
+#[derive(Debug, Clone)]
+enum GlobalInfo {
+    Scalar { addr: u32, ty: CType },
+    Array(ArrayInfo),
 }
 
 struct Codegen<'a> {
@@ -387,6 +572,10 @@ struct Codegen<'a> {
     /// but the name alone is meaningless without an index -- see
     /// `docs/gindema-cc.md`).
     arrays: HashMap<String, ArrayInfo>,
+    /// Every file-scope variable, plus this function's own `static`
+    /// locals, by name. Consulted after `locals` and `arrays`, so a local
+    /// of the same name shadows a global, as in C.
+    globals: HashMap<String, GlobalInfo>,
     /// The next unused address in `gindema-vm`'s global heap -- a single
     /// counter threaded across every function in the compiled unit the
     /// same way `next_slot` is for locals (see [`compile_program`]'s doc
@@ -394,15 +583,20 @@ struct Codegen<'a> {
     /// begin with: it's one flat region shared by the whole program.
     next_heap_slot: u32,
     return_ty: CType,
-    /// (continue_target, break_target) for each loop currently being
-    /// compiled, innermost last.
-    loop_labels: Vec<(LabelId, LabelId)>,
-    /// Lazily-created constant-pool indices for the masks/biases the
-    /// truncation and unsigned-comparison sequences need, memoized so a
-    /// function with many such sites doesn't add the same constant to
-    /// the pool over and over.
-    mask32: Option<u16>,
-    sign_bit32: Option<u16>,
+    /// (continue_target, break_target) for each loop or `switch`
+    /// currently being compiled, innermost last. A `switch` has no
+    /// continue target of its own (`None`): a `continue` inside one
+    /// belongs to the nearest enclosing *loop*, a `break` to whichever
+    /// of the two is innermost.
+    loop_labels: Vec<(Option<LabelId>, LabelId)>,
+    /// Constant-pool indices already handed out for an `Int`/`Bool` value
+    /// (`(is_bool, value)`), so the same constant isn't added to the pool
+    /// again at every use -- narrow-type truncation alone needs a couple
+    /// per site.
+    consts: HashMap<(bool, i64), u16>,
+    /// Lazily-created constant-pool index for the 64-bit sign bit the
+    /// unsigned-comparison sequence needs, memoized like the rest of the
+    /// pool (see `consts`).
     sign_bit64: Option<u16>,
     /// Whether this is the program's entry function (halts on `return`)
     /// or a callee (returns to its caller on `return`) -- see
@@ -419,20 +613,61 @@ struct Codegen<'a> {
 }
 
 impl<'a> Codegen<'a> {
-    fn lookup(&self, name: &str, line: usize) -> Result<(u8, CType), CcError> {
-        self.locals.get(name).copied().ok_or_else(|| {
-            if self.arrays.contains_key(name) {
-                CcError::Parse(
-                    line,
-                    format!(
-                        "array '{name}' can only be indexed, or passed to a function \
-                         parameter declared as an array"
-                    ),
-                )
-            } else {
-                CcError::Parse(line, format!("undeclared variable '{name}'"))
+    /// Resolves a scalar variable by name: a local (or parameter) first,
+    /// then a global. An array's bare name isn't a scalar value -- it's an
+    /// error here, with a message saying what *is* allowed.
+    fn lookup(&self, name: &str, line: usize) -> Result<(VarRef, CType), CcError> {
+        if let Some(&(slot, ty)) = self.locals.get(name) {
+            return Ok((VarRef::Local(slot), ty));
+        }
+        let array_error = || {
+            CcError::Parse(
+                line,
+                format!(
+                    "array '{name}' can only be indexed, or passed to a function \
+                     parameter declared as an array"
+                ),
+            )
+        };
+        if self.arrays.contains_key(name) {
+            return Err(array_error());
+        }
+        match self.globals.get(name) {
+            Some(GlobalInfo::Scalar { addr, ty }) => Ok((VarRef::Global(*addr), *ty)),
+            Some(GlobalInfo::Array(_)) => Err(array_error()),
+            None => Err(CcError::Parse(
+                line,
+                format!("undeclared variable '{name}'"),
+            )),
+        }
+    }
+
+    /// The layout of the array named `name`: a local one (or an array
+    /// parameter) first, then a global.
+    fn find_array(&self, name: &str) -> Option<ArrayInfo> {
+        self.arrays
+            .get(name)
+            .cloned()
+            .or_else(|| match self.globals.get(name) {
+                Some(GlobalInfo::Array(info)) => Some(info.clone()),
+                _ => None,
+            })
+    }
+
+    /// Pushes `info`'s base heap address: loaded from the local slot
+    /// holding it, or -- for a global array, whose address is fixed -- as
+    /// a constant.
+    fn emit_array_base(&mut self, info: &ArrayInfo, line: usize) -> Result<(), CcError> {
+        match info.global_addr {
+            Some(addr) => {
+                let c = self.const_index(Value::Int(i64::from(addr)), line)?;
+                self.builder.load_const(c);
             }
-        })
+            None => {
+                self.builder.load_local(info.base_addr_slot);
+            }
+        }
+        Ok(())
     }
 
     /// The value of `index`, if it's a compile-time constant this file
@@ -447,9 +682,9 @@ impl<'a> Codegen<'a> {
     /// anything more general than that.
     fn literal_index_value(index: &Expr) -> Option<i64> {
         match index {
-            Expr::IntLit(i, _) => Some(*i),
+            Expr::IntLit(i, _) | Expr::TypedLit(i, _, _) => Some(*i),
             Expr::Unary(UnOp::Neg, inner, _) => match inner.as_ref() {
-                Expr::IntLit(i, _) => Some(-*i),
+                Expr::IntLit(i, _) | Expr::TypedLit(i, _, _) => Some(i.wrapping_neg()),
                 _ => None,
             },
             _ => None,
@@ -498,9 +733,12 @@ impl<'a> Codegen<'a> {
     /// [`Codegen::compile_compound_assign`]).
     fn has_side_effects(expr: &Expr) -> bool {
         match expr {
-            Expr::Assign(..) | Expr::CompoundAssign(..) | Expr::Call(..) => true,
-            Expr::IntLit(..) | Expr::BoolLit(..) | Expr::Ident(..) => false,
-            Expr::Unary(_, inner, _) => Self::has_side_effects(inner),
+            Expr::Assign(..) | Expr::CompoundAssign(..) | Expr::IncDec(..) | Expr::Call(..) => true,
+            Expr::IntLit(..) | Expr::TypedLit(..) | Expr::BoolLit(..) | Expr::Ident(..) => false,
+            Expr::Unary(_, inner, _) | Expr::Cast(_, inner, _) => Self::has_side_effects(inner),
+            Expr::Ternary(c, a, b, _) => {
+                Self::has_side_effects(c) || Self::has_side_effects(a) || Self::has_side_effects(b)
+            }
             Expr::Binary(_, l, r, _) => Self::has_side_effects(l) || Self::has_side_effects(r),
             Expr::Index(base, index, _) => {
                 Self::has_side_effects(base) || Self::has_side_effects(index)
@@ -538,7 +776,7 @@ impl<'a> Codegen<'a> {
                 ))
             }
         };
-        let info = self.arrays.get(name).cloned().ok_or_else(|| {
+        let info = self.find_array(name).ok_or_else(|| {
             CcError::Parse(name_line, format!("'{name}' is not a declared array"))
         })?;
         let (declared, given) = (info.dims.len(), indices.len());
@@ -586,7 +824,7 @@ impl<'a> Codegen<'a> {
     /// arrays always emitted. All arithmetic is wrapping (`AddWrap` /
     /// `MulWrap`), matching how the 1D path already treated addresses.
     fn emit_element_address(&mut self, info: &ArrayInfo, indices: &[&Expr]) -> Result<(), CcError> {
-        self.builder.load_local(info.base_addr_slot);
+        self.emit_array_base(info, indices[0].line())?;
         self.compile_expr(indices[0])?;
         for (&index, &dim) in indices.iter().zip(&info.dims).skip(1) {
             let dim_const = self.const_index(Value::Int(i64::from(dim)), index.line())?;
@@ -629,32 +867,12 @@ impl<'a> Codegen<'a> {
         Ok(slot)
     }
 
-    /// `elem_ty name[d0][d1]...;`. Reserves the product of every
-    /// dimension's length (`d0 * d1 * ...`) as consecutive addresses in
-    /// `gindema-vm`'s global heap for the array's elements -- already
-    /// zero-filled, the heap's own default for every address, so there's
-    /// no explicit initialization loop to emit here, only to declare the
-    /// region exists -- plus one ordinary local slot holding that
-    /// region's base address. `name` itself always resolves to that
-    /// address from here on (see [`ArrayInfo`]'s own doc comment and
-    /// [`Codegen::resolve_element`]), the same way a real C array decays to
-    /// the address of its first element wherever it's used, not to any
-    /// element's value directly.
-    ///
-    /// No runtime bounds checking against `dims` happens anywhere in this
-    /// file -- `Expr::Index`/`Lvalue::Index`'s only runtime check is
-    /// `gindema-vm`'s own global-heap-range one (`0..heap_size`, covering
-    /// every array in the whole compiled unit at once, not each one's own
-    /// declared length). An index past one array's own end can silently
-    /// read or write into a *different* array's region instead of
-    /// erroring, exactly like a real C buffer overrun into adjacent
-    /// memory -- matching real C's own lack of bounds checking here, not
-    /// a gap specific to this compiler.
     fn compile_array_decl(
         &mut self,
         elem_ty: CType,
         name: &str,
         dims: &[u32],
+        init: Option<&Initializer>,
         line: usize,
     ) -> Result<(), CcError> {
         let overflow = || {
@@ -676,39 +894,382 @@ impl<'a> Codegen<'a> {
         let base_const = self.const_index(Value::Int(i64::from(base)), line)?;
         self.builder.load_const(base_const);
         self.builder.store_local(addr_slot);
-        self.arrays.insert(
-            name.to_string(),
-            ArrayInfo {
-                base_addr_slot: addr_slot,
-                elem_ty,
-                dims: dims.to_vec(),
-                outer_len_known: true,
-            },
-        );
+        let info = ArrayInfo {
+            base_addr_slot: addr_slot,
+            elem_ty,
+            dims: dims.to_vec(),
+            outer_len_known: true,
+            global_addr: None,
+        };
+        self.arrays.insert(name.to_string(), info.clone());
+        if let Some(init) = init {
+            // A local array's initializer runs every time the declaration
+            // does (so one inside a loop starts fresh each pass), and
+            // everything it doesn't list is zeroed.
+            self.emit_array_initializer(&info, base, init, true, line)?;
+        }
         Ok(())
     }
 
+    /// Stores an array initializer's values into the array whose elements
+    /// start at heap address `base`. Elements it doesn't list are zero:
+    /// with `zero_fill`, a run-time loop clears the whole array first
+    /// (skipped when every element is listed); a global's region is
+    /// already zero when the program starts, so its caller passes `false`.
+    fn emit_array_initializer(
+        &mut self,
+        info: &ArrayInfo,
+        base: u32,
+        init: &Initializer,
+        zero_fill: bool,
+        line: usize,
+    ) -> Result<(), CcError> {
+        let Initializer::List(items) = init else {
+            return Err(CcError::Parse(
+                line,
+                "an array must be initialized with a brace list".to_string(),
+            ));
+        };
+        let mut flat: Vec<(u64, &Expr)> = Vec::new();
+        let mut it = items.iter().peekable();
+        Self::flatten_initializer(&info.dims, &mut it, 0, &mut flat, line)?;
+        if it.peek().is_some() {
+            return Err(CcError::Parse(
+                line,
+                "excess elements in array initializer".to_string(),
+            ));
+        }
+        let total: u64 = info.dims.iter().map(|&d| u64::from(d)).product();
+        if zero_fill && (flat.len() as u64) < total {
+            self.emit_zero_fill(u64::from(base), u64::from(base) + total, line)?;
+        }
+        for (index, value) in flat {
+            self.compile_expr_as(value, info.elem_ty)?;
+            let addr = self.const_index(Value::Int((u64::from(base) + index) as i64), line)?;
+            self.builder.load_const(addr);
+            self.builder.store_heap();
+        }
+        Ok(())
+    }
+
+    /// Walks an initializer's items in order, assigning each scalar the
+    /// flat (row-major) index it initializes, with C's rules: a braced
+    /// item fills one entry of the current dimension, and a run of bare
+    /// values with no braces of their own ("brace elision") fills entries
+    /// of the inner dimensions in order. Stops when the dimension is full
+    /// or the items run out; what's left over is the caller's to check.
+    fn flatten_initializer<'e>(
+        dims: &[u32],
+        it: &mut std::iter::Peekable<std::slice::Iter<'e, Initializer>>,
+        base: u64,
+        out: &mut Vec<(u64, &'e Expr)>,
+        line: usize,
+    ) -> Result<(), CcError> {
+        let sub_size: u64 = dims[1..].iter().map(|&d| u64::from(d)).product();
+        for pos in 0..u64::from(dims[0]) {
+            let Some(&item) = it.peek() else {
+                return Ok(());
+            };
+            let at = base + pos * sub_size;
+            if dims.len() == 1 {
+                match item {
+                    Initializer::Expr(e) => {
+                        out.push((at, e));
+                        it.next();
+                    }
+                    Initializer::List(_) => {
+                        return Err(CcError::Parse(
+                            line,
+                            "braces around a single array element are not supported".to_string(),
+                        ))
+                    }
+                }
+            } else {
+                match item {
+                    Initializer::List(inner) => {
+                        it.next();
+                        let mut sub = inner.iter().peekable();
+                        Self::flatten_initializer(&dims[1..], &mut sub, at, out, line)?;
+                        if sub.peek().is_some() {
+                            return Err(CcError::Parse(
+                                line,
+                                "excess elements in array initializer".to_string(),
+                            ));
+                        }
+                    }
+                    Initializer::Expr(_) => {
+                        Self::flatten_initializer(&dims[1..], it, at, out, line)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Emits a run-time loop storing zero into heap cells `from..to`.
+    fn emit_zero_fill(&mut self, from: u64, to: u64, line: usize) -> Result<(), CcError> {
+        let counter = self.alloc_slot(line)?;
+        let head = self.builder.new_label();
+        let done = self.builder.new_label();
+        let from_c = self.const_index(Value::Int(from as i64), line)?;
+        let to_c = self.const_index(Value::Int(to as i64), line)?;
+        let zero = self.const_index(Value::Int(0), line)?;
+        let one = self.const_index(Value::Int(1), line)?;
+        self.builder.load_const(from_c);
+        self.builder.store_local(counter);
+        self.builder.place_label(head);
+        self.builder.load_local(counter);
+        self.builder.load_const(to_c);
+        self.builder.lt();
+        self.builder.jump_if_false(done);
+        self.builder.load_const(zero);
+        self.builder.load_local(counter);
+        self.builder.store_heap();
+        self.builder.load_local(counter);
+        self.builder.load_const(one);
+        self.builder.add_wrap();
+        self.builder.store_local(counter);
+        self.builder.jump(head);
+        self.builder.place_label(done);
+        Ok(())
+    }
+
+    /// The program-start code for one global / `static` local with an
+    /// initializer.
+    fn emit_global_init(&mut self, job: &InitJob<'_>) -> Result<(), CcError> {
+        match (&job.info, job.init) {
+            (GlobalInfo::Scalar { addr, ty }, init) => {
+                let value = match init {
+                    Initializer::Expr(e) => e,
+                    Initializer::List(items) => match items.as_slice() {
+                        [Initializer::Expr(e)] => e,
+                        _ => {
+                            return Err(CcError::Parse(
+                                job.line,
+                                "a scalar needs exactly one initializer value".to_string(),
+                            ))
+                        }
+                    },
+                };
+                self.compile_expr_as(value, *ty)?;
+                let c = self.const_index(Value::Int(i64::from(*addr)), job.line)?;
+                self.builder.load_const(c);
+                self.builder.store_heap();
+                Ok(())
+            }
+            (GlobalInfo::Array(info), init) => {
+                let base = info.global_addr.expect("a global array has an address");
+                self.emit_array_initializer(info, base, init, false, job.line)
+            }
+        }
+    }
+
+    /// `switch (scrutinee) { case A: ... default: ... }`. The scrutinee is
+    /// evaluated once (after integer promotion), then compared against
+    /// each `case` constant in turn, jumping to the matching arm; no match
+    /// goes to `default`, or past the whole switch without one. Arm
+    /// bodies are laid out in source order, so one without a `break` falls
+    /// through into the next exactly as in C. `break` inside leaves the
+    /// switch; `continue` still belongs to the enclosing loop.
+    fn compile_switch(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[SwitchArm],
+        line: usize,
+    ) -> Result<(), CcError> {
+        let ty = self.infer_type(scrutinee)?.promote();
+        let slot = self.alloc_slot(line)?;
+        self.compile_expr_as(scrutinee, ty)?;
+        self.builder.store_local(slot);
+        let end = self.builder.new_label();
+        let arm_labels: Vec<LabelId> = arms.iter().map(|_| self.builder.new_label()).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut default_arm: Option<usize> = None;
+        for (i, arm) in arms.iter().enumerate() {
+            for label in &arm.labels {
+                match label {
+                    CaseLabel::Default => {
+                        if default_arm.replace(i).is_some() {
+                            return Err(CcError::Parse(
+                                line,
+                                "multiple 'default' labels in one switch".to_string(),
+                            ));
+                        }
+                    }
+                    CaseLabel::Case(e) => {
+                        let (value, value_ty) = Self::const_eval(e)?;
+                        let value = Self::const_convert(value, value_ty, ty);
+                        if !seen.insert(value) {
+                            return Err(CcError::Parse(
+                                e.line(),
+                                format!("duplicate case value {value}"),
+                            ));
+                        }
+                        self.builder.load_local(slot);
+                        let c = self.const_index(Value::Int(value), e.line())?;
+                        self.builder.load_const(c);
+                        self.builder.eq();
+                        self.builder.not();
+                        self.builder.jump_if_false(arm_labels[i]);
+                    }
+                }
+            }
+        }
+        self.builder.jump(match default_arm {
+            Some(i) => arm_labels[i],
+            None => end,
+        });
+        self.loop_labels.push((None, end));
+        for (i, arm) in arms.iter().enumerate() {
+            self.builder.place_label(arm_labels[i]);
+            self.compile_block(&arm.body)?;
+        }
+        self.loop_labels.pop();
+        self.builder.place_label(end);
+        Ok(())
+    }
+
+    /// `value` converted to `to` the way a C conversion of a *constant*
+    /// does (see [`Codegen::convert`] for the run-time version).
+    fn const_convert(value: i64, _from: CType, to: CType) -> i64 {
+        if to == CType::Bool {
+            i64::from(value != 0)
+        } else if to.needs_truncate() {
+            to.truncate(value)
+        } else {
+            value
+        }
+    }
+
+    /// Evaluates an integer constant expression -- literals, casts,
+    /// operators and `?:` over them -- at compile time, with C's own
+    /// conversion rules, returning its value and type. Anything that
+    /// names a variable or calls a function is an error.
+    fn const_eval(e: &Expr) -> Result<(i64, CType), CcError> {
+        let not_const =
+            |line: usize| CcError::Parse(line, "expression is not an integer constant".to_string());
+        match e {
+            Expr::IntLit(v, _) => Ok((*v, CType::Int)),
+            Expr::TypedLit(v, ty, _) => Ok((*v, *ty)),
+            Expr::BoolLit(b, _) => Ok((i64::from(*b), CType::Int)),
+            Expr::Cast(ty, inner, _) => {
+                let (v, from) = Self::const_eval(inner)?;
+                Ok((Self::const_convert(v, from, *ty), *ty))
+            }
+            Expr::Unary(op, inner, _) => {
+                let (v, t) = Self::const_eval(inner)?;
+                match op {
+                    UnOp::Not => Ok((i64::from(v == 0), CType::Int)),
+                    UnOp::Neg => {
+                        let t = t.promote();
+                        Ok((Self::const_convert(v.wrapping_neg(), t, t), t))
+                    }
+                    UnOp::BitNot => {
+                        let t = t.promote();
+                        Ok((Self::const_convert(!v, t, t), t))
+                    }
+                }
+            }
+            Expr::Ternary(c, a, b, _) => {
+                let (cv, _) = Self::const_eval(c)?;
+                let (av, at) = Self::const_eval(a)?;
+                let (bv, bt) = Self::const_eval(b)?;
+                let ty = Self::ternary_type(at, bt);
+                Ok(if cv != 0 {
+                    (Self::const_convert(av, at, ty), ty)
+                } else {
+                    (Self::const_convert(bv, bt, ty), ty)
+                })
+            }
+            Expr::Binary(op, l, r, line) => {
+                let (lv, lt) = Self::const_eval(l)?;
+                let (rv, rt) = Self::const_eval(r)?;
+                match op {
+                    BinOp::And => return Ok((i64::from(lv != 0 && rv != 0), CType::Int)),
+                    BinOp::Or => return Ok((i64::from(lv != 0 || rv != 0), CType::Int)),
+                    BinOp::Shl | BinOp::Shr => {
+                        let ty = lt.promote();
+                        let a = Self::const_convert(lv, lt, ty);
+                        let n = (Self::const_convert(rv, rt, rt.promote()) & 63) as u32;
+                        let shifted = if *op == BinOp::Shl {
+                            a.wrapping_shl(n)
+                        } else if ty.is_unsigned() {
+                            ((a as u64) >> n) as i64
+                        } else {
+                            a >> n
+                        };
+                        return Ok((Self::const_convert(shifted, ty, ty), ty));
+                    }
+                    _ => {}
+                }
+                let ty = CType::usual(lt, rt);
+                let (a, b) = (
+                    Self::const_convert(lv, lt, ty),
+                    Self::const_convert(rv, rt, ty),
+                );
+                let unsigned = ty.is_unsigned();
+                let ord = if unsigned {
+                    (a as u64).cmp(&(b as u64))
+                } else {
+                    a.cmp(&b)
+                };
+                let value = match op {
+                    BinOp::Lt => return Ok((i64::from(ord.is_lt()), CType::Int)),
+                    BinOp::Gt => return Ok((i64::from(ord.is_gt()), CType::Int)),
+                    BinOp::Le => return Ok((i64::from(ord.is_le()), CType::Int)),
+                    BinOp::Ge => return Ok((i64::from(ord.is_ge()), CType::Int)),
+                    BinOp::Eq => return Ok((i64::from(ord.is_eq()), CType::Int)),
+                    BinOp::Ne => return Ok((i64::from(ord.is_ne()), CType::Int)),
+                    BinOp::Add => a.wrapping_add(b),
+                    BinOp::Sub => a.wrapping_sub(b),
+                    BinOp::Mul => a.wrapping_mul(b),
+                    BinOp::Div | BinOp::Mod => {
+                        if b == 0 {
+                            return Err(CcError::Parse(
+                                *line,
+                                "division by zero in a constant expression".to_string(),
+                            ));
+                        }
+                        match (op, unsigned) {
+                            (BinOp::Div, true) => ((a as u64) / (b as u64)) as i64,
+                            (BinOp::Div, false) => a.wrapping_div(b),
+                            (_, true) => ((a as u64) % (b as u64)) as i64,
+                            (_, false) => a.wrapping_rem(b),
+                        }
+                    }
+                    BinOp::BitAnd => a & b,
+                    BinOp::BitOr => a | b,
+                    BinOp::BitXor => a ^ b,
+                    _ => return Err(not_const(*line)),
+                };
+                Ok((Self::const_convert(value, ty, ty), ty))
+            }
+            other => Err(not_const(other.line())),
+        }
+    }
+
+    /// Adds `v` to the constant pool and returns its index -- reusing the
+    /// index already handed out for the same `Int`/`Bool` value, so a
+    /// constant used at many sites (every narrow-type truncation needs a
+    /// couple) takes one pool slot, not one per use.
     fn const_index(&mut self, v: Value, line: usize) -> Result<u16, CcError> {
-        self.builder
+        let key = match &v {
+            Value::Int(i) => Some((false, *i)),
+            Value::Bool(b) => Some((true, i64::from(*b))),
+            _ => None,
+        };
+        if let Some(k) = key {
+            if let Some(&idx) = self.consts.get(&k) {
+                return Ok(idx);
+            }
+        }
+        let idx = self
+            .builder
             .add_const(v)
-            .map_err(|e| CcError::Parse(line, format!("constant pool error: {e}")))
-    }
-
-    fn mask32_const(&mut self) -> Result<u16, CcError> {
-        if let Some(idx) = self.mask32 {
-            return Ok(idx);
+            .map_err(|e| CcError::Parse(line, format!("constant pool error: {e}")))?;
+        if let Some(k) = key {
+            self.consts.insert(k, idx);
         }
-        let idx = self.const_index(Value::Int(0xFFFF_FFFF), 0)?;
-        self.mask32 = Some(idx);
-        Ok(idx)
-    }
-
-    fn sign_bit32_const(&mut self) -> Result<u16, CcError> {
-        if let Some(idx) = self.sign_bit32 {
-            return Ok(idx);
-        }
-        let idx = self.const_index(Value::Int(0x8000_0000), 0)?;
-        self.sign_bit32 = Some(idx);
         Ok(idx)
     }
 
@@ -725,47 +1286,99 @@ impl<'a> Codegen<'a> {
     }
 
     /// Truncates the top-of-stack `i64` to `ty`'s actual width, the way a
-    /// 32-bit C integer type's arithmetic wraps on every real
+    /// C integer type narrower than 64 bits wraps on every real
     /// implementation this project targets. A no-op for `Long`/`ULong`
     /// (already the full 64 bits `Value::Int` stores) and `Bool`/`Void`.
     ///
-    /// `UInt`: masks to the low 32 bits (`AND 0xFFFFFFFF`) -- the
-    /// canonical non-negative `i64` representation for an unsigned
-    /// 32-bit value here.
+    /// Unsigned types (`UInt8`/`UInt16`/`UInt`): mask to the low N bits
+    /// (`AND 2^N - 1`) -- the canonical non-negative `i64` representation
+    /// for an unsigned value here.
     ///
-    /// `Int`: the low 32 bits need *sign-extending* back out to the full
-    /// 64 bits, and `gindema-vm` has no dedicated instruction for that.
-    /// Done instead with the identity `sign_extend_32(v) = (v XOR
-    /// 0x80000000) - 0x80000000` for `v` already masked to `0..2^32`:
-    /// flipping bit 31 turns `v`'s top half (`v >= 2^31`, meant to be
-    /// negative) into `v - 2^31` and its bottom half (`v < 2^31`, meant
-    /// to stay positive) into `v + 2^31`; subtracting `2^31` back out
-    /// then lands on `v - 2^32` for the top half and `v` unchanged for
-    /// the bottom half -- exactly signed 32-bit wraparound, with no
-    /// branch needed. Verified by
+    /// Signed types (`Int8`/`Int16`/`Int`): the low N bits need
+    /// *sign-extending* back out to the full 64 bits, and `gindema-vm` has
+    /// no dedicated instruction for that. Done instead with the identity
+    /// `sign_extend_N(v) = (v XOR 2^(N-1)) - 2^(N-1)` for `v` already
+    /// masked to `0..2^N`: flipping bit N-1 turns `v`'s top half
+    /// (`v >= 2^(N-1)`, meant to be negative) into `v - 2^(N-1)` and its
+    /// bottom half (meant to stay positive) into `v + 2^(N-1)`;
+    /// subtracting `2^(N-1)` back out then lands on `v - 2^N` for the top
+    /// half and `v` unchanged for the bottom half -- exactly signed
+    /// wraparound, with no branch needed. Verified by
     /// `truncate_sign_extends_int_and_zero_extends_uint` below across
-    /// values on both sides of the bit-31 boundary.
+    /// values on both sides of the sign-bit boundary, and for the narrow
+    /// widths by `narrow_truncation_matches_the_host_truncate`.
     fn emit_truncate(&mut self, ty: CType) -> Result<(), CcError> {
-        match ty {
-            CType::UInt => {
-                let mask = self.mask32_const()?;
-                self.builder.load_const(mask);
-                self.builder.and();
-                Ok(())
-            }
-            CType::Int => {
-                let mask = self.mask32_const()?;
-                self.builder.load_const(mask);
-                self.builder.and();
-                let bias = self.sign_bit32_const()?;
-                self.builder.load_const(bias);
-                self.builder.xor();
-                self.builder.load_const(bias);
-                self.builder.sub_wrap();
-                Ok(())
-            }
-            CType::Long | CType::ULong | CType::Bool | CType::Void => Ok(()),
+        let bits = ty.bits();
+        if !ty.needs_truncate() {
+            return Ok(());
         }
+        let mask = self.const_index(Value::Int((1i64 << bits) - 1), 0)?;
+        self.builder.load_const(mask);
+        self.builder.and();
+        if !ty.is_unsigned() {
+            let bias = self.const_index(Value::Int(1i64 << (bits - 1)), 0)?;
+            self.builder.load_const(bias);
+            self.builder.xor();
+            self.builder.load_const(bias);
+            self.builder.sub_wrap();
+        }
+        Ok(())
+    }
+
+    /// Converts the top-of-stack value from type `from` to type `to`, as
+    /// C's assignment, argument-passing, return and cast conversions do.
+    ///
+    /// - Between integer types: a no-op when every value of `from` is
+    ///   also a value of `to` ([`CType::fits_in`]) or `to` is 64 bits
+    ///   wide (every value is already stored as its full `i64`, so e.g. a
+    ///   negative `int` becoming `uint64_t` already has the right bits);
+    ///   otherwise a truncation to `to`'s width.
+    /// - To `bool`: `value != 0`, as C converts any scalar.
+    /// - From `bool`: `0` or `1`.
+    ///
+    /// Neither side may be `void`.
+    fn convert(&mut self, from: CType, to: CType, line: usize) -> Result<(), CcError> {
+        if from == to {
+            return Ok(());
+        }
+        if from == CType::Void || to == CType::Void {
+            return Err(CcError::Parse(
+                line,
+                "a void expression has no value to use here".to_string(),
+            ));
+        }
+        if to == CType::Bool {
+            let zero = self.const_index(Value::Int(0), line)?;
+            self.builder.load_const(zero);
+            self.builder.eq();
+            self.builder.not();
+            return Ok(());
+        }
+        if from == CType::Bool {
+            return self.emit_bool_to_int(line);
+        }
+        if matches!(to, CType::Long | CType::ULong) || from.fits_in(to) {
+            return Ok(());
+        }
+        self.emit_truncate(to)
+    }
+
+    /// Turns the `Bool` on top of the stack into the `Int` `1` or `0` --
+    /// `gindema-vm` keeps the two as different kinds of value, and
+    /// arithmetic on a `Bool` is a runtime type error there, while in C a
+    /// comparison's result is just a small integer (`count += x > y;`).
+    fn emit_bool_to_int(&mut self, line: usize) -> Result<(), CcError> {
+        let if_false = self.builder.new_label();
+        let end = self.builder.new_label();
+        let one = self.const_index(Value::Int(1), line)?;
+        let zero = self.const_index(Value::Int(0), line)?;
+        self.builder.jump_if_false(if_false);
+        self.builder.load_const(one);
+        self.builder.jump(end);
+        self.builder.place_label(if_false);
+        self.builder.load_const(zero);
+        self.builder.place_label(end);
+        Ok(())
     }
 
     /// Flips the sign bit of the top-of-stack `i64` -- the first half of
@@ -808,11 +1421,7 @@ impl<'a> Codegen<'a> {
                 self.compile_call_common(name, args, *line)?;
                 Ok(())
             }
-            Stmt::Expr(e) => {
-                self.compile_expr(e)?;
-                self.builder.pop(); // the statement's value is always discarded
-                Ok(())
-            }
+            Stmt::Expr(e) => self.compile_for_effect(e),
             Stmt::VarDecl {
                 ty,
                 name,
@@ -830,7 +1439,11 @@ impl<'a> Codegen<'a> {
                     // loop-body variable re-enters scope fresh each
                     // time), not just once before the VM starts running.
                     None => {
-                        let zero = self.const_index(Value::Int(0), *line)?;
+                        let zero = if *ty == CType::Bool {
+                            self.const_index(Value::Bool(false), *line)?
+                        } else {
+                            self.const_index(Value::Int(0), *line)?
+                        };
                         self.builder.load_const(zero);
                     }
                 }
@@ -841,8 +1454,9 @@ impl<'a> Codegen<'a> {
                 elem_ty,
                 name,
                 dims,
+                init,
                 line,
-            } => self.compile_array_decl(*elem_ty, name, dims, *line),
+            } => self.compile_array_decl(*elem_ty, name, dims, init.as_ref(), *line),
             Stmt::If {
                 cond,
                 then_branch,
@@ -876,13 +1490,39 @@ impl<'a> Codegen<'a> {
                 // `while`'s own `continue` target is the condition check
                 // itself (there's no separate step clause) -- same label
                 // as `head`.
-                self.loop_labels.push((head, end));
+                self.loop_labels.push((Some(head), end));
                 self.compile_block(body)?;
                 self.loop_labels.pop();
                 self.builder.jump(head);
                 self.builder.place_label(end);
                 Ok(())
             }
+            Stmt::DoWhile { body, cond, .. } => {
+                let head = self.builder.new_label();
+                let continue_label = self.builder.new_label();
+                let end = self.builder.new_label();
+                self.builder.place_label(head);
+                self.loop_labels.push((Some(continue_label), end));
+                self.compile_block(body)?;
+                self.loop_labels.pop();
+                // `continue` lands on the condition check, not back at
+                // the top of the body.
+                self.builder.place_label(continue_label);
+                self.compile_condition(cond)?;
+                self.builder.jump_if_false(end);
+                self.builder.jump(head);
+                self.builder.place_label(end);
+                Ok(())
+            }
+            Stmt::Switch {
+                scrutinee,
+                arms,
+                line,
+            } => self.compile_switch(scrutinee, arms, *line),
+            // A `static` local's storage was reserved (and its initializer
+            // queued) before any function was compiled; the declaration
+            // itself does nothing at run time.
+            Stmt::StaticLocal(_) => Ok(()),
             Stmt::For {
                 init,
                 cond,
@@ -904,13 +1544,12 @@ impl<'a> Codegen<'a> {
                     self.compile_condition(c)?;
                     self.builder.jump_if_false(end);
                 }
-                self.loop_labels.push((continue_label, end));
+                self.loop_labels.push((Some(continue_label), end));
                 self.compile_block(body)?;
                 self.loop_labels.pop();
                 self.builder.place_label(continue_label);
                 if let Some(s) = step {
-                    self.compile_expr(s)?;
-                    self.builder.pop(); // the step's value (if any) is discarded
+                    self.compile_for_effect(s)?; // the step's value is discarded
                 }
                 self.builder.jump(head);
                 self.builder.place_label(end);
@@ -936,17 +1575,21 @@ impl<'a> Codegen<'a> {
                 )),
             },
             Stmt::Break(line) => {
-                let (_, break_label) =
-                    self.loop_labels.last().copied().ok_or_else(|| {
-                        CcError::Parse(*line, "'break' outside a loop".to_string())
-                    })?;
+                let (_, break_label) = self.loop_labels.last().copied().ok_or_else(|| {
+                    CcError::Parse(*line, "'break' outside a loop or switch".to_string())
+                })?;
                 self.builder.jump(break_label);
                 Ok(())
             }
             Stmt::Continue(line) => {
-                let (continue_label, _) = self.loop_labels.last().copied().ok_or_else(|| {
-                    CcError::Parse(*line, "'continue' outside a loop".to_string())
-                })?;
+                let continue_label = self
+                    .loop_labels
+                    .iter()
+                    .rev()
+                    .find_map(|(c, _)| *c)
+                    .ok_or_else(|| {
+                        CcError::Parse(*line, "'continue' outside a loop".to_string())
+                    })?;
                 self.builder.jump(continue_label);
                 Ok(())
             }
@@ -957,29 +1600,33 @@ impl<'a> Codegen<'a> {
     // Expressions
     // -------------------------------------------------------------
 
-    /// The type an expression's value has, as far as it can be
-    /// determined without a value in hand -- `None` only for a pure
-    /// integer-literal subtree with nothing around it to take a type
-    /// from (an operator's dispatch falls back to [`CType::Int`] in that
-    /// case; see e.g. [`Codegen::compile_arith_like`]).
-    fn infer_type(&self, expr: &Expr) -> Result<Option<CType>, CcError> {
-        match expr {
-            Expr::IntLit(..) => Ok(None),
-            Expr::BoolLit(..) => Ok(Some(CType::Bool)),
-            Expr::Ident(name, line) => Ok(Some(self.lookup(name, *line)?.1)),
-            Expr::Index(base, index, _) => Ok(Some(self.resolve_element(base, index)?.0.elem_ty)),
-            Expr::Assign(Lvalue::Ident(name), _, line) => Ok(Some(self.lookup(name, *line)?.1)),
-            Expr::Assign(Lvalue::Index(base, index), _, _) => {
-                Ok(Some(self.resolve_element(base, index)?.0.elem_ty))
+    /// The C type of `expr`'s value, per C's own rules: literals have
+    /// their literal type, arithmetic operands go through the integer
+    /// promotions and usual arithmetic conversions, comparisons and `!`,
+    /// `&&`, `||` give `bool` (C's `int`, here kept as `bool` so it can
+    /// feed a condition directly), shifts take their *left* operand's
+    /// promoted type, and so on.
+    fn infer_type(&self, expr: &Expr) -> Result<CType, CcError> {
+        Ok(match expr {
+            Expr::IntLit(..) => CType::Int,
+            Expr::TypedLit(_, ty, _) => *ty,
+            Expr::BoolLit(..) => CType::Bool,
+            Expr::Ident(name, line) => self.lookup(name, *line)?.1,
+            Expr::Index(base, index, _) => self.resolve_element(base, index)?.0.elem_ty,
+            Expr::Assign(Lvalue::Ident(name), _, line)
+            | Expr::CompoundAssign(Lvalue::Ident(name), _, _, line)
+            | Expr::IncDec(Lvalue::Ident(name), _, _, line) => self.lookup(name, *line)?.1,
+            Expr::Assign(Lvalue::Index(base, index), _, _)
+            | Expr::CompoundAssign(Lvalue::Index(base, index), _, _, _)
+            | Expr::IncDec(Lvalue::Index(base, index), _, _, _) => {
+                self.resolve_element(base, index)?.0.elem_ty
             }
-            Expr::CompoundAssign(Lvalue::Ident(name), _, _, line) => {
-                Ok(Some(self.lookup(name, *line)?.1))
+            Expr::Cast(ty, _, _) => *ty,
+            Expr::Ternary(_, then_value, else_value, _) => {
+                Self::ternary_type(self.infer_type(then_value)?, self.infer_type(else_value)?)
             }
-            Expr::CompoundAssign(Lvalue::Index(base, index), _, _, _) => {
-                Ok(Some(self.resolve_element(base, index)?.0.elem_ty))
-            }
-            Expr::Unary(UnOp::Not, _, _) => Ok(Some(CType::Bool)),
-            Expr::Unary(UnOp::Neg | UnOp::BitNot, inner, _) => self.infer_type(inner),
+            Expr::Unary(UnOp::Not, _, _) => CType::Bool,
+            Expr::Unary(UnOp::Neg | UnOp::BitNot, inner, _) => self.infer_type(inner)?.promote(),
             Expr::Binary(
                 BinOp::Lt
                 | BinOp::Gt
@@ -990,16 +1637,27 @@ impl<'a> Codegen<'a> {
                 | BinOp::And
                 | BinOp::Or,
                 ..,
-            ) => Ok(Some(CType::Bool)),
-            Expr::Binary(_, l, r, _) => Ok(self.infer_type(l)?.or(self.infer_type(r)?)),
-            Expr::Call(name, _, line) => Ok(Some(
+            ) => CType::Bool,
+            Expr::Binary(BinOp::Shl | BinOp::Shr, l, _, _) => self.infer_type(l)?.promote(),
+            Expr::Binary(_, l, r, _) => CType::usual(self.infer_type(l)?, self.infer_type(r)?),
+            Expr::Call(name, _, line) => {
                 self.functions
                     .get(name)
                     .ok_or_else(|| {
                         CcError::Parse(*line, format!("call to undeclared function '{name}'"))
                     })?
-                    .return_ty,
-            )),
+                    .return_ty
+            }
+        })
+    }
+
+    /// `c ? a : b`'s type: `bool` if both branches are, otherwise the
+    /// usual arithmetic conversion of the two.
+    fn ternary_type(a: CType, b: CType) -> CType {
+        if a == CType::Bool && b == CType::Bool {
+            CType::Bool
+        } else {
+            CType::usual(a, b)
         }
     }
 
@@ -1018,14 +1676,47 @@ impl<'a> Codegen<'a> {
                 self.builder.load_const(idx);
                 Ok(())
             }
+            Expr::TypedLit(v, _, line) => {
+                let idx = self.const_index(Value::Int(*v), *line)?;
+                self.builder.load_const(idx);
+                Ok(())
+            }
             Expr::BoolLit(b, line) => {
                 let idx = self.const_index(Value::Bool(*b), *line)?;
                 self.builder.load_const(idx);
                 Ok(())
             }
+            Expr::Cast(ty, inner, line) => {
+                let from = self.infer_type(inner)?;
+                self.compile_expr(inner)?;
+                self.convert(from, *ty, *line)
+            }
+            Expr::Ternary(cond, then_value, else_value, _) => {
+                let ty =
+                    Self::ternary_type(self.infer_type(then_value)?, self.infer_type(else_value)?);
+                self.compile_condition(cond)?;
+                let else_label = self.builder.new_label();
+                let end_label = self.builder.new_label();
+                self.builder.jump_if_false(else_label);
+                self.compile_expr_as(then_value, ty)?;
+                self.builder.jump(end_label);
+                self.builder.place_label(else_label);
+                self.compile_expr_as(else_value, ty)?;
+                self.builder.place_label(end_label);
+                Ok(())
+            }
             Expr::Ident(name, line) => {
-                let (slot, _) = self.lookup(name, *line)?;
-                self.builder.load_local(slot);
+                let (var, _) = self.lookup(name, *line)?;
+                match var {
+                    VarRef::Local(slot) => {
+                        self.builder.load_local(slot);
+                    }
+                    VarRef::Global(addr) => {
+                        let c = self.const_index(Value::Int(i64::from(addr)), *line)?;
+                        self.builder.load_const(c);
+                        self.builder.load_heap();
+                    }
+                }
                 Ok(())
             }
             Expr::Unary(op, inner, line) => self.compile_unary(*op, inner, *line),
@@ -1038,13 +1729,22 @@ impl<'a> Codegen<'a> {
                 Ok(())
             }
             Expr::Assign(Lvalue::Ident(name), value, line) => {
-                let (slot, ty) = self.lookup(name, *line)?;
+                let (var, ty) = self.lookup(name, *line)?;
                 self.compile_expr_as(value, ty)?;
                 // An assignment is itself an expression in C (`x = 5`
                 // evaluates to `5`): duplicate the value so one copy is
                 // stored and the other stays as this expression's result.
                 self.builder.dup();
-                self.builder.store_local(slot);
+                match var {
+                    VarRef::Local(slot) => {
+                        self.builder.store_local(slot);
+                    }
+                    VarRef::Global(addr) => {
+                        let c = self.const_index(Value::Int(i64::from(addr)), *line)?;
+                        self.builder.load_const(c);
+                        self.builder.store_heap();
+                    }
+                }
                 Ok(())
             }
             Expr::Assign(Lvalue::Index(base, index), value, line) => {
@@ -1065,6 +1765,9 @@ impl<'a> Codegen<'a> {
             }
             Expr::CompoundAssign(lvalue, op, rhs, line) => {
                 self.compile_compound_assign(lvalue, *op, rhs, *line)
+            }
+            Expr::IncDec(lvalue, is_incr, is_prefix, line) => {
+                self.compile_inc_dec(lvalue, *is_incr, *is_prefix, *line)
             }
             Expr::Call(name, args, line) => {
                 let ret_ty = self.compile_call_common(name, args, *line)?;
@@ -1116,7 +1819,7 @@ impl<'a> Codegen<'a> {
         let expected = Self::shape_string(elem_ty, None, inner);
         let (root, indices) = Self::collect_subscripts(arg);
         let info = match root {
-            Expr::Ident(name, _) => self.arrays.get(name).cloned(),
+            Expr::Ident(name, _) => self.find_array(name),
             _ => None,
         }
         .ok_or_else(|| {
@@ -1159,7 +1862,7 @@ impl<'a> Codegen<'a> {
             }
             Self::check_literal_index_bounds(index, info.dims[k])?;
         }
-        self.builder.load_local(info.base_addr_slot);
+        self.emit_array_base(&info, line)?;
         if given > 0 {
             // Address of the sub-array's first element: the Horner offset
             // over the subscripts given, scaled by the size of one
@@ -1201,16 +1904,12 @@ impl<'a> Codegen<'a> {
         out
     }
 
-    /// `lvalue OP= rhs`, evaluating the target's subscripts exactly once,
-    /// like real C (`a[i = i + 1] += 5` bumps `i` once, not twice).
-    ///
-    /// A bare name has no subscripts, so reading it and assigning to it
-    /// is exactly `name = name OP rhs`. For an array element, each
-    /// *impure* subscript (one containing an assignment or a call -- see
+    /// Returns `lvalue` rewritten so that reading it and writing it back
+    /// evaluates its subscripts exactly once: each *impure* subscript (one
+    /// containing an assignment, increment or call -- see
     /// [`Codegen::has_side_effects`]) is evaluated once into a hidden
-    /// temporary local, and the element is then read and written back
-    /// through that temporary instead; a pure subscript (the usual
-    /// `a[i] += x`, `m[y][x] += x`) is left in place, since evaluating it
+    /// temporary local and replaced by a reference to it; a pure one (the
+    /// usual `a[i]`, `m[y][x]`) is left in place, since evaluating it
     /// twice is unobservable. That keeps every ordinary compound
     /// assignment compiling to the same instructions it always did.
     /// Literal subscripts are never hoisted, so their compile-time bounds
@@ -1218,15 +1917,9 @@ impl<'a> Codegen<'a> {
     ///
     /// The temporary's name starts with `$`, which can't appear in a C
     /// identifier, so it can never collide with a user's variable.
-    fn compile_compound_assign(
-        &mut self,
-        lvalue: &Lvalue,
-        op: BinOp,
-        rhs: &Expr,
-        line: usize,
-    ) -> Result<(), CcError> {
-        let target = match lvalue {
-            Lvalue::Ident(name) => Lvalue::Ident(name.clone()),
+    fn stabilize_target(&mut self, lvalue: &Lvalue, line: usize) -> Result<Lvalue, CcError> {
+        match lvalue {
+            Lvalue::Ident(name) => Ok(Lvalue::Ident(name.clone())),
             Lvalue::Index(base, index) => {
                 let (info, indices) = self.resolve_element(base, index)?;
                 Self::check_element_bounds(&info, &indices)?;
@@ -1234,11 +1927,12 @@ impl<'a> Codegen<'a> {
                 let mut stable: Vec<Expr> = Vec::with_capacity(indices.len());
                 for sub in &indices {
                     if Self::has_side_effects(sub) {
+                        let ty = self.infer_type(sub)?;
                         self.compile_expr(sub)?;
                         let slot = self.alloc_slot(line)?;
                         self.builder.store_local(slot);
                         let temp = format!("${slot}");
-                        self.locals.insert(temp.clone(), (slot, CType::Long));
+                        self.locals.insert(temp.clone(), (slot, ty));
                         stable.push(Expr::Ident(temp, sub.line()));
                     } else {
                         stable.push((*sub).clone());
@@ -1249,15 +1943,80 @@ impl<'a> Codegen<'a> {
                 for sub in stable {
                     rebuilt_base = Expr::Index(Box::new(rebuilt_base), Box::new(sub), line);
                 }
-                Lvalue::Index(Box::new(rebuilt_base), Box::new(last))
+                Ok(Lvalue::Index(Box::new(rebuilt_base), Box::new(last)))
             }
-        };
-        let read = match &target {
+        }
+    }
+
+    /// The expression that reads `target`'s current value.
+    fn read_lvalue(target: &Lvalue, line: usize) -> Expr {
+        match target {
             Lvalue::Ident(name) => Expr::Ident(name.clone(), line),
             Lvalue::Index(base, index) => Expr::Index(base.clone(), index.clone(), line),
-        };
+        }
+    }
+
+    /// `lvalue OP= rhs`, evaluating the target's subscripts exactly once,
+    /// like real C (`a[i = i + 1] += 5` bumps `i` once, not twice). See
+    /// [`Codegen::stabilize_target`].
+    fn compile_compound_assign(
+        &mut self,
+        lvalue: &Lvalue,
+        op: BinOp,
+        rhs: &Expr,
+        line: usize,
+    ) -> Result<(), CcError> {
+        let target = self.stabilize_target(lvalue, line)?;
+        let read = Self::read_lvalue(&target, line);
         let combined = Expr::Binary(op, Box::new(read), Box::new(rhs.clone()), line);
         self.compile_expr(&Expr::Assign(target, Box::new(combined), line))
+    }
+
+    /// `++x`, `--x`, `x++`, `x--`. A prefix form is `x += 1` (its value
+    /// is the new one). A postfix form's value is the *old* one: the old
+    /// value is read into a hidden temporary first, the target is then
+    /// set to that temporary plus or minus one, and the temporary is what
+    /// the expression leaves behind -- so `queue[tail++] = x` stores at
+    /// the old `tail`.
+    fn compile_inc_dec(
+        &mut self,
+        lvalue: &Lvalue,
+        is_incr: bool,
+        is_prefix: bool,
+        line: usize,
+    ) -> Result<(), CcError> {
+        let op = if is_incr { BinOp::Add } else { BinOp::Sub };
+        let one = Expr::IntLit(1, line);
+        if is_prefix {
+            return self.compile_compound_assign(lvalue, op, &one, line);
+        }
+        let target = self.stabilize_target(lvalue, line)?;
+        let read = Self::read_lvalue(&target, line);
+        let ty = self.infer_type(&read)?;
+        self.compile_expr(&read)?;
+        let slot = self.alloc_slot(line)?;
+        self.builder.store_local(slot);
+        let temp = format!("${slot}");
+        self.locals.insert(temp.clone(), (slot, ty));
+        let new_value = Expr::Binary(op, Box::new(Expr::Ident(temp, line)), Box::new(one), line);
+        self.compile_expr(&Expr::Assign(target, Box::new(new_value), line))?;
+        self.builder.pop();
+        self.builder.load_local(slot);
+        Ok(())
+    }
+
+    /// Compiles `expr` for its side effect only, leaving nothing on the
+    /// stack. A postfix `x++` whose old value nobody wants is compiled as
+    /// the cheaper prefix form.
+    fn compile_for_effect(&mut self, expr: &Expr) -> Result<(), CcError> {
+        match expr {
+            Expr::IncDec(lvalue, is_incr, false, line) => {
+                self.compile_inc_dec(lvalue, *is_incr, true, *line)?;
+            }
+            other => self.compile_expr(other)?,
+        }
+        self.builder.pop();
+        Ok(())
     }
 
     /// Compiles a call to `name` with `args`: evaluates every argument,
@@ -1310,30 +2069,21 @@ impl<'a> Codegen<'a> {
         Ok(info.return_ty)
     }
 
-    /// Compiles `expr`, then truncates its result to `expected` --
-    /// always safe to call even when `expr` is already canonical (a
-    /// redundant truncation is a no-op), and needed for a value that
-    /// isn't the direct result of an operation that already truncated it
-    /// (a bare literal flowing straight into a declaration's initializer
-    /// or a `return`, for instance).
+    /// Compiles `expr` and converts the result to `expected` (C's
+    /// assignment-style conversion -- see [`Codegen::convert`]), leaving
+    /// exactly one value of that type on the stack.
     fn compile_expr_as(&mut self, expr: &Expr, expected: CType) -> Result<(), CcError> {
+        let from = self.infer_type(expr)?;
         self.compile_expr(expr)?;
-        self.emit_truncate(expected)
+        self.convert(from, expected, expr.line())
     }
 
-    /// Compiles `expr`, coercing the result to an actual `Value::Bool`
-    /// if it isn't one already -- design problem #1 in the module doc
-    /// comment. Used everywhere `gindema-vm` needs a real `Bool`
-    /// (`if`/`while`/`for`'s conditions, `&&`/`||`'s operands).
     fn compile_condition(&mut self, expr: &Expr) -> Result<(), CcError> {
         let ty = self.infer_type(expr)?;
         self.compile_expr(expr)?;
-        if ty != Some(CType::Bool) {
+        if ty != CType::Bool {
             // C treats any nonzero scalar as true.
-            let zero = self.const_index(Value::Int(0), expr.line())?;
-            self.builder.load_const(zero);
-            self.builder.eq();
-            self.builder.not();
+            self.convert(ty, CType::Bool, expr.line())?;
         }
         Ok(())
     }
@@ -1349,8 +2099,10 @@ impl<'a> Codegen<'a> {
                 Ok(())
             }
             UnOp::Neg => {
-                let ty = self.infer_type(inner)?.unwrap_or(CType::Int);
-                self.compile_expr(inner)?;
+                // The operand is promoted first (`-x` on a `uint8_t` is an
+                // `int` negation, not an 8-bit wrap).
+                let ty = self.infer_type(inner)?.promote();
+                self.compile_expr_as(inner, ty)?;
                 self.builder.neg();
                 if ty.is_32_bit() {
                     self.emit_truncate(ty)?;
@@ -1358,8 +2110,8 @@ impl<'a> Codegen<'a> {
                 Ok(())
             }
             UnOp::BitNot => {
-                let ty = self.infer_type(inner)?.unwrap_or(CType::Int);
-                self.compile_expr(inner)?;
+                let ty = self.infer_type(inner)?.promote();
+                self.compile_expr_as(inner, ty)?;
                 // No dedicated bitwise-not opcode exists; `~x` is the
                 // ordinary identity `x XOR -1` (an all-ones 64-bit
                 // pattern), valid regardless of `ty`'s width -- a
@@ -1445,19 +2197,21 @@ impl<'a> Codegen<'a> {
     /// in a different order than it was written (as reversing the
     /// *push* order, rather than swapping the already-computed values,
     /// would).
+    ///
+    /// Both operands are first converted to their common type (C's usual
+    /// arithmetic conversions), so `int` against `unsigned` compares as
+    /// unsigned, exactly as in C.
     fn compile_relational(&mut self, op: BinOp, l: &Expr, r: &Expr) -> Result<(), CcError> {
-        let ty = self
-            .infer_type(l)?
-            .or(self.infer_type(r)?)
-            .unwrap_or(CType::Int);
+        let ty = CType::usual(self.infer_type(l)?, self.infer_type(r)?);
         // See design problem #2 in the module doc comment: only `ULong`
-        // needs the sign-bit trick.
+        // needs the sign-bit trick (a `UInt`'s canonical form is already
+        // non-negative, so the plain signed `Lt` is right for it).
         let unsigned_trick = ty == CType::ULong;
-        self.compile_expr(l)?;
+        self.compile_expr_as(l, ty)?;
         if unsigned_trick {
             self.emit_xor_sign_bit64()?;
         }
-        self.compile_expr(r)?;
+        self.compile_expr_as(r, ty)?;
         if unsigned_trick {
             self.emit_xor_sign_bit64()?;
         }
@@ -1473,10 +2227,19 @@ impl<'a> Codegen<'a> {
 
     /// `==`/`!=`. Bit-for-bit equality doesn't depend on signed vs.
     /// unsigned interpretation at all, so unlike `compile_relational`
-    /// this never needs the sign-bit trick regardless of operand type.
+    /// this never needs the sign-bit trick -- but the operands still go
+    /// through the usual arithmetic conversions first, so `-1 == 4294967295u`
+    /// is true, as in C. Two `bool` operands are compared as they are.
     fn compile_equality(&mut self, op: BinOp, l: &Expr, r: &Expr) -> Result<(), CcError> {
-        self.compile_expr(l)?;
-        self.compile_expr(r)?;
+        let (lt, rt) = (self.infer_type(l)?, self.infer_type(r)?);
+        if lt == CType::Bool && rt == CType::Bool {
+            self.compile_expr(l)?;
+            self.compile_expr(r)?;
+        } else {
+            let ty = CType::usual(lt, rt);
+            self.compile_expr_as(l, ty)?;
+            self.compile_expr_as(r, ty)?;
+        }
         self.builder.eq();
         if op == BinOp::Ne {
             self.builder.not();
@@ -1484,7 +2247,9 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    /// `/` and `%`.
+    /// `/` and `%`. Both operands are converted to their common type
+    /// first (C's usual arithmetic conversions), and the division is
+    /// unsigned only if that common type is.
     fn compile_div_mod(
         &mut self,
         op: BinOp,
@@ -1492,14 +2257,11 @@ impl<'a> Codegen<'a> {
         r: &Expr,
         line: usize,
     ) -> Result<(), CcError> {
-        let ty = self
-            .infer_type(l)?
-            .or(self.infer_type(r)?)
-            .unwrap_or(CType::Int);
+        let ty = CType::usual(self.infer_type(l)?, self.infer_type(r)?);
         match op {
             BinOp::Div => {
-                self.compile_expr(l)?;
-                self.compile_expr(r)?;
+                self.compile_expr_as(l, ty)?;
+                self.compile_expr_as(r, ty)?;
                 if ty.is_unsigned() {
                     self.builder.udiv();
                 } else {
@@ -1508,8 +2270,8 @@ impl<'a> Codegen<'a> {
             }
             BinOp::Mod => {
                 if ty.is_unsigned() {
-                    self.compile_expr(l)?;
-                    self.compile_expr(r)?;
+                    self.compile_expr_as(l, ty)?;
+                    self.compile_expr_as(r, ty)?;
                     self.builder.urem();
                 } else {
                     // No signed-remainder opcode exists in gindema-vm
@@ -1524,9 +2286,9 @@ impl<'a> Codegen<'a> {
                     // in them twice.
                     let a_slot = self.alloc_slot(line)?;
                     let b_slot = self.alloc_slot(line)?;
-                    self.compile_expr(l)?;
+                    self.compile_expr_as(l, ty)?;
                     self.builder.store_local(a_slot);
-                    self.compile_expr(r)?;
+                    self.compile_expr_as(r, ty)?;
                     self.builder.store_local(b_slot);
                     self.builder.load_local(a_slot);
                     self.builder.load_local(a_slot);
@@ -1548,13 +2310,21 @@ impl<'a> Codegen<'a> {
     /// `+`, `-`, `*`, `&`, `|`, `^`, `<<`. `>>` has its own function
     /// ([`Codegen::compile_shr`]) -- unlike every operator here, it
     /// needs different handling for signed vs. unsigned operands.
+    ///
+    /// For all but `<<`, both operands are converted to their common type
+    /// (C's usual arithmetic conversions) and the result has that type.
+    /// A shift's result has its *left* operand's promoted type instead,
+    /// and the shift count is converted on its own, independent of it.
     fn compile_arith_like(&mut self, op: BinOp, l: &Expr, r: &Expr) -> Result<(), CcError> {
-        let ty = self
-            .infer_type(l)?
-            .or(self.infer_type(r)?)
-            .unwrap_or(CType::Int);
-        self.compile_expr(l)?;
-        self.compile_expr(r)?;
+        let (lt, rt) = (self.infer_type(l)?, self.infer_type(r)?);
+        let (ty, rhs_ty) = if op == BinOp::Shl {
+            (lt.promote(), rt.promote())
+        } else {
+            let common = CType::usual(lt, rt);
+            (common, common)
+        };
+        self.compile_expr_as(l, ty)?;
+        self.compile_expr_as(r, rhs_ty)?;
         match op {
             // The wrapping forms, not the checked `Add`/`Sub`/`Mul`:
             // two `UInt`s just under 2^32 multiplied together exceed
@@ -1586,15 +2356,15 @@ impl<'a> Codegen<'a> {
     /// unsigned left operand but arithmetic (sign-extending) for a
     /// signed one -- `gindema-vm`'s only `Shr` opcode is logical, so the
     /// unsigned case maps to it directly but the signed case needs
-    /// [`Codegen::emit_arithmetic_shr`] to correct for that.
+    /// [`Codegen::emit_arithmetic_shr`] to correct for that. The result
+    /// has the left operand's *promoted* type, and the shift count is
+    /// converted on its own.
     fn compile_shr(&mut self, l: &Expr, r: &Expr, line: usize) -> Result<(), CcError> {
-        let ty = self
-            .infer_type(l)?
-            .or(self.infer_type(r)?)
-            .unwrap_or(CType::Int);
+        let ty = self.infer_type(l)?.promote();
+        let count_ty = self.infer_type(r)?.promote();
         if ty.is_unsigned() {
-            self.compile_expr(l)?;
-            self.compile_expr(r)?;
+            self.compile_expr_as(l, ty)?;
+            self.compile_expr_as(r, count_ty)?;
             self.builder.shr();
         } else {
             // Each operand is needed twice in the formula below, so both
@@ -1602,9 +2372,9 @@ impl<'a> Codegen<'a> {
             // (which would evaluate a side effect in either one twice).
             let x_slot = self.alloc_slot(line)?;
             let n_slot = self.alloc_slot(line)?;
-            self.compile_expr(l)?;
+            self.compile_expr_as(l, ty)?;
             self.builder.store_local(x_slot);
-            self.compile_expr(r)?;
+            self.compile_expr_as(r, count_ty)?;
             self.builder.store_local(n_slot);
             self.emit_arithmetic_shr(x_slot, n_slot)?;
         }
@@ -1957,7 +2727,7 @@ mod tests {
     /// `builder.build()` calls: `build()` takes the builder's
     /// instruction/constant state via `mem::take` (see its own doc
     /// comment), but a `Codegen`'s memoized constant-pool indices
-    /// (`mask32`, etc.) aren't reset by that -- reusing one across builds
+    /// (`consts`, `sign_bit64`) aren't reset by that -- reusing one across builds
     /// would read back indices from an already-emptied pool.
     macro_rules! fresh_codegen {
         ($builder:expr, $functions:expr, $return_ty:expr) => {
@@ -1966,11 +2736,11 @@ mod tests {
                 locals: HashMap::new(),
                 next_slot: 0,
                 arrays: HashMap::new(),
+                globals: HashMap::new(),
                 next_heap_slot: 0,
                 return_ty: $return_ty,
                 loop_labels: Vec::new(),
-                mask32: None,
-                sign_bit32: None,
+                consts: HashMap::new(),
                 sign_bit64: None,
                 is_entry: true,
                 functions: &$functions,
@@ -2917,5 +3687,738 @@ mod tests {
         assert!(is_compile_error(
             "int f(int a[], int n) { return n; }\nint main() { int x[2]; return f(x); }"
         ));
+    }
+    // ---- narrow integer types and C's conversion rules ----
+
+    fn int_result(src: &str, args: &[i64]) -> i64 {
+        let args: Vec<Value> = args.iter().map(|&a| Value::Int(a)).collect();
+        match run(src, &args).unwrap() {
+            Some(Value::Int(v)) => v,
+            other => panic!("expected an Int result, got {other:?} for {src}"),
+        }
+    }
+
+    #[test]
+    fn narrow_types_wrap_when_stored() {
+        assert_eq!(
+            int_result("int f() { uint8_t a = 200; a += 100; return a; }", &[]),
+            44
+        );
+        assert_eq!(
+            int_result("int f() { int8_t b = 100; b += 100; return b; }", &[]),
+            -56
+        );
+        assert_eq!(
+            int_result("int f() { uint16_t c = 65535; c += 1; return c; }", &[]),
+            0
+        );
+        assert_eq!(
+            int_result("int f() { int16_t d = 32767; d += 1; return d; }", &[]),
+            -32768
+        );
+        assert_eq!(
+            int_result("int f() { uint8_t e = 0; e -= 1; return e; }", &[]),
+            255
+        );
+        assert_eq!(
+            int_result("int f() { uint8_t g = 255; g++; return g; }", &[]),
+            0
+        );
+        assert_eq!(
+            int_result("int f() { int8_t h = -128; h--; return h; }", &[]),
+            127
+        );
+    }
+
+    #[test]
+    fn arithmetic_on_narrow_values_is_carried_out_in_int() {
+        // 200 + 100 doesn't wrap at 8 bits until it's *stored* in one.
+        let src = "int f() { uint8_t a = 200; uint8_t b = 100; return a + b; }";
+        assert_eq!(int_result(src, &[]), 300);
+        let src = "int f() { uint8_t a = 200; uint8_t b = 100; return (uint8_t)(a + b); }";
+        assert_eq!(int_result(src, &[]), 44);
+        let src = "int f() { uint8_t a = 200; uint8_t b = 100; uint8_t c = a * b; return c; }";
+        assert_eq!(int_result(src, &[]), (200 * 100) % 256);
+        let src = "int f() { int8_t a = -100; int8_t b = 100; return a * b; }";
+        assert_eq!(int_result(src, &[]), -10000);
+    }
+
+    #[test]
+    fn unary_operators_promote_a_narrow_operand_to_int_first() {
+        assert_eq!(int_result("int f() { uint8_t a = 5; return -a; }", &[]), -5);
+        assert_eq!(int_result("int f() { uint8_t a = 5; return ~a; }", &[]), -6);
+        assert_eq!(
+            int_result("int f() { uint16_t a = 0; return ~a; }", &[]),
+            -1
+        );
+        assert_eq!(
+            int_result("int f() { uint8_t a = 5; return (uint8_t)~a; }", &[]),
+            250
+        );
+    }
+
+    #[test]
+    fn shifts_use_the_left_operands_promoted_type() {
+        assert_eq!(
+            int_result("int f() { uint8_t b = 255; return b << 4; }", &[]),
+            4080
+        );
+        assert_eq!(
+            int_result("int f() { int8_t c = -4; return c >> 1; }", &[]),
+            -2
+        );
+        assert_eq!(
+            int_result("int f() { uint8_t b = 255; return b >> 4; }", &[]),
+            15
+        );
+        // The shift count's own type doesn't matter to the result's type.
+        assert_eq!(
+            int_result(
+                "int f() { uint8_t b = 3; uint32_t n = 2; return b << n; }",
+                &[]
+            ),
+            12
+        );
+    }
+
+    #[test]
+    fn comparing_signed_with_unsigned_converts_to_the_unsigned_type() {
+        // The classic: -1 becomes 4294967295 against an unsigned operand.
+        assert_eq!(
+            int_result("int f() { int a = -1; uint32_t b = 1; return a < b; }", &[]),
+            0
+        );
+        assert_eq!(int_result("int f() { return -1 < 1u; }", &[]), 0);
+        assert_eq!(int_result("int f() { return -1 < 1; }", &[]), 1);
+        // ...but two narrow types are both promoted to plain int first.
+        assert_eq!(
+            int_result(
+                "int f() { int8_t a = -1; uint8_t b = 1; return a < b; }",
+                &[]
+            ),
+            1
+        );
+        // int against 64-bit long is a signed 64-bit comparison.
+        assert_eq!(
+            int_result("int f() { int a = -1; int64_t b = 1; return a < b; }", &[]),
+            1
+        );
+        // 32-bit unsigned against 64-bit long: long can hold every value.
+        assert_eq!(
+            int_result(
+                "int f() { uint32_t a = 4000000000u; int64_t b = -1; return a > b; }",
+                &[]
+            ),
+            1
+        );
+        // int against unsigned long: both go unsigned 64-bit.
+        assert_eq!(
+            int_result("int f() { int a = -1; uint64_t b = 1; return a < b; }", &[]),
+            0
+        );
+    }
+
+    #[test]
+    fn equality_converts_both_sides_to_the_common_type() {
+        assert_eq!(
+            int_result(
+                "int f() { int a = -1; uint32_t b = 4294967295u; return a == b; }",
+                &[]
+            ),
+            1
+        );
+        assert_eq!(
+            int_result(
+                "int f() { int a = -1; uint32_t b = 4294967295u; return a != b; }",
+                &[]
+            ),
+            0
+        );
+        // Two bool values still compare directly.
+        assert_eq!(
+            int_result(
+                "int f(int a, int b) { return (a > 0) == (b > 0); }",
+                &[3, 9]
+            ),
+            1
+        );
+        assert_eq!(
+            int_result(
+                "int f(int a, int b) { return (a > 0) == (b > 0); }",
+                &[3, -9]
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn mixed_width_arithmetic_takes_the_wider_type() {
+        // `int * long` is a 64-bit multiply (the literal is long: too big for int).
+        assert_eq!(
+            run(
+                "int64_t f(int a) { return a * 3000000000; }",
+                &[Value::Int(2)]
+            )
+            .unwrap(),
+            Some(Value::Int(6_000_000_000))
+        );
+        // uint32 + int64 is int64: no 32-bit wrap.
+        let src = "int64_t f() { uint32_t b = 4000000000u; int64_t c = -1; return b + c; }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(3_999_999_999)));
+        // int * uint32 wraps as unsigned 32-bit.
+        let src = "uint32_t f() { int a = -2; uint32_t b = 3; return a * b; }";
+        assert_eq!(run(src, &[]).unwrap(), Some(Value::Int(0xFFFF_FFFA)));
+    }
+
+    #[test]
+    fn division_and_modulo_convert_their_operands_to_the_common_type() {
+        let src = "uint32_t f() { int a = -7; uint32_t b = 2; return a / b; }";
+        assert_eq!(
+            run(src, &[]).unwrap(),
+            Some(Value::Int(i64::from((-7i32) as u32 / 2)))
+        );
+        let src = "uint32_t f() { int a = -7; uint32_t b = 5; return a % b; }";
+        assert_eq!(
+            run(src, &[]).unwrap(),
+            Some(Value::Int(i64::from((-7i32) as u32 % 5)))
+        );
+        // Plain signed division still truncates toward zero.
+        assert_eq!(
+            int_result("int f() { int a = -7; int b = 2; return a / b; }", &[]),
+            -3
+        );
+        assert_eq!(
+            int_result(
+                "int f() { int8_t a = -7; uint8_t b = 2; return a % b; }",
+                &[]
+            ),
+            -1
+        );
+    }
+
+    #[test]
+    fn literals_have_the_type_c_gives_them() {
+        assert_eq!(int_result("int f() { return 0x80000000 > 5; }", &[]), 1);
+        assert_eq!(int_result("int f() { return 2147483648 > 5; }", &[]), 1);
+        // Hex 0x80000000 is unsigned (-1 converts to it); decimal 2147483648 is long.
+        assert_eq!(int_result("int f() { return -1 < 0x80000000; }", &[]), 0);
+        assert_eq!(int_result("int f() { return -1 < 2147483648; }", &[]), 1);
+        assert_eq!(int_result("int f() { return 4294967295 > -1; }", &[]), 1);
+        assert_eq!(int_result("int f() { return 4294967295u > -1; }", &[]), 0);
+        assert_eq!(
+            run("uint32_t f() { return 1u << 31; }", &[]).unwrap(),
+            Some(Value::Int(0x8000_0000))
+        );
+        assert_eq!(
+            int_result("int f() { return (int)(1u << 31) < 0; }", &[]),
+            1
+        );
+    }
+
+    // ---- casts ----
+
+    #[test]
+    fn casts_truncate_and_reinterpret_like_c() {
+        assert_eq!(int_result("int f() { return (uint8_t)300; }", &[]), 44);
+        assert_eq!(int_result("int f() { return (int8_t)200; }", &[]), -56);
+        assert_eq!(int_result("int f() { return (uint8_t)-1; }", &[]), 255);
+        assert_eq!(int_result("int f() { return (int)4294967295u; }", &[]), -1);
+        assert_eq!(int_result("int f() { return (int16_t)70000; }", &[]), 4464);
+        assert_eq!(
+            run("uint32_t f() { return (uint32_t)-1; }", &[]).unwrap(),
+            Some(Value::Int(0xFFFF_FFFF))
+        );
+        // Widening a negative int to uint64 keeps all 64 bits' worth.
+        assert_eq!(
+            run("uint64_t f() { return (uint64_t)-1; }", &[]).unwrap(),
+            Some(Value::Int(-1))
+        );
+        assert_eq!(int_result("int f() { return (int)(int64_t)-5; }", &[]), -5);
+    }
+
+    #[test]
+    fn a_cast_to_bool_tests_for_nonzero() {
+        assert_eq!(int_result("int f() { return (bool)5; }", &[]), 1);
+        assert_eq!(int_result("int f() { return (bool)0; }", &[]), 0);
+        assert_eq!(int_result("int f() { return (bool)-3; }", &[]), 1);
+        assert_eq!(int_result("int f() { return (int)(5 > 3); }", &[]), 1);
+    }
+
+    #[test]
+    fn a_cast_has_the_target_type_in_the_surrounding_expression() {
+        // (uint8_t)x + 1 is an int add of a 0..255 value, not a wrap.
+        assert_eq!(int_result("int f() { return (uint8_t)255 + 1; }", &[]), 256);
+        assert_eq!(
+            int_result("int f(int x) { return (uint8_t)x + (uint8_t)x; }", &[200]),
+            400
+        );
+    }
+
+    // ---- ternary and bool-as-integer ----
+
+    #[test]
+    fn a_ternary_picks_by_its_condition() {
+        let src = "int f(int a, int b) { return a > b ? a : b; }";
+        assert_eq!(int_result(src, &[3, 9]), 9);
+        assert_eq!(int_result(src, &[9, 3]), 9);
+        let src = "int f(int x) { return x < 0 ? -1 : x == 0 ? 0 : 1; }";
+        assert_eq!(int_result(src, &[-5]), -1);
+        assert_eq!(int_result(src, &[0]), 0);
+        assert_eq!(int_result(src, &[7]), 1);
+    }
+
+    #[test]
+    fn a_ternary_only_evaluates_the_branch_it_takes() {
+        let src = "int f(int c) { int x = 0; int r = c ? (x = 1) : (x = 2); return r * 10 + x; }";
+        assert_eq!(int_result(src, &[1]), 11);
+        assert_eq!(int_result(src, &[0]), 22);
+    }
+
+    #[test]
+    fn a_ternary_converts_both_branches_to_their_common_type() {
+        // int : unsigned is unsigned, so -1 becomes 4294967295 either way.
+        let src = "int f(int c) { int a = -1; uint32_t b = 1; return (c ? a : b) > 0; }";
+        assert_eq!(int_result(src, &[1]), 1);
+        assert_eq!(int_result(src, &[0]), 1);
+        let src = "int64_t f(int c) { int a = 5; int64_t b = 6000000000; return c ? a : b; }";
+        assert_eq!(run(src, &[Value::Int(1)]).unwrap(), Some(Value::Int(5)));
+        assert_eq!(
+            run(src, &[Value::Int(0)]).unwrap(),
+            Some(Value::Int(6_000_000_000))
+        );
+    }
+
+    #[test]
+    fn comparison_results_work_as_small_integers() {
+        let src = "int f() { int c = 0; c += 5 > 3; c += 2 > 3; c += (1 == 1) * 10; \
+                    return c + (3 < 4) * 100; }";
+        assert_eq!(int_result(src, &[]), 111);
+        let src =
+            "int f(int x) { int a[2]; a[0] = x > 1; a[1] = x > 100; return a[0] * 10 + a[1] + 5; }";
+        assert_eq!(int_result(src, &[5]), 15);
+        assert_eq!(int_result(src, &[0]), 5);
+    }
+
+    #[test]
+    fn a_bool_variable_takes_any_integer_and_tests_for_nonzero() {
+        let src = "int f() { bool b = 5; bool c = 0; return b * 10 + c * 3 + !b + !c * 7; }";
+        assert_eq!(int_result(src, &[]), 17);
+        let src = "int f(int x) { bool b = x; if (b) { return 1; } return 2; }";
+        assert_eq!(int_result(src, &[9]), 1);
+        assert_eq!(int_result(src, &[0]), 2);
+        // An uninitialized bool is false.
+        assert_eq!(
+            int_result("int f() { bool b; if (b) { return 1; } return 2; }", &[]),
+            2
+        );
+    }
+
+    // ---- do/while ----
+
+    #[test]
+    fn a_do_while_body_runs_once_even_if_the_condition_starts_false() {
+        assert_eq!(
+            int_result(
+                "int f() { int n = 0; do { n++; } while (0); return n; }",
+                &[]
+            ),
+            1
+        );
+        assert_eq!(
+            int_result(
+                "int f(int k) { int n = 0; do { n++; } while (n < k); return n; }",
+                &[5]
+            ),
+            5
+        );
+        assert_eq!(
+            int_result(
+                "int f(int k) { int n = 0; do { n++; } while (n < k); return n; }",
+                &[0]
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn continue_in_a_do_while_jumps_to_the_condition_not_the_top() {
+        let src = "int f() {\n\
+                    \tint i = 0; int s = 0;\n\
+                    \tdo { i++; if (i % 2 == 0) { continue; } s += i; } while (i < 7);\n\
+                    \treturn s * 100 + i;\n\
+                    }";
+        // 1 + 3 + 5 + 7 = 16, and i ends at 7 (continue must still test i < 7).
+        assert_eq!(int_result(src, &[]), 1607);
+    }
+
+    #[test]
+    fn break_leaves_a_do_while() {
+        let src =
+            "int f() { int i = 0; do { i++; if (i == 4) { break; } } while (i < 100); return i; }";
+        assert_eq!(int_result(src, &[]), 4);
+    }
+
+    // ---- switch ----
+
+    fn switch_reference(x: i64) -> i64 {
+        let mut r = 0;
+        // case 1: r += 1; fallthrough; case 2: r += 10; break;
+        // case 3: case 4: r += 100; break;
+        // default: r += 1000; (falls into case 9)
+        // case 9: r += 5; break;
+        match x {
+            1 => r += 11,
+            2 => r += 10,
+            3 | 4 => r += 100,
+            9 => r += 5,
+            _ => r += 1005,
+        }
+        r
+    }
+
+    #[test]
+    fn switch_matches_falls_through_and_takes_a_default_in_the_middle() {
+        let src = "int f(int x) {\n\
+                    \tint r = 0;\n\
+                    \tswitch (x) {\n\
+                    \t\tcase 1: r += 1;\n\
+                    \t\tcase 2: r += 10; break;\n\
+                    \t\tcase 3:\n\
+                    \t\tcase 4: r += 100; break;\n\
+                    \t\tdefault: r += 1000;\n\
+                    \t\tcase 9: r += 5; break;\n\
+                    \t}\n\
+                    \treturn r;\n\
+                    }";
+        for x in [-3i64, 0, 1, 2, 3, 4, 5, 8, 9, 10, 100] {
+            assert_eq!(int_result(src, &[x]), switch_reference(x), "x = {x}");
+        }
+    }
+
+    #[test]
+    fn a_switch_with_no_match_and_no_default_does_nothing() {
+        let src = "int f(int x) { int r = 7; switch (x) { case 1: r = 1; break; case 2: r = 2; break; } return r; }";
+        assert_eq!(int_result(src, &[1]), 1);
+        assert_eq!(int_result(src, &[3]), 7);
+        assert_eq!(
+            int_result("int f(int x) { switch (x) { } return 4; }", &[1]),
+            4
+        );
+    }
+
+    #[test]
+    fn break_leaves_only_the_switch_and_continue_still_belongs_to_the_loop() {
+        let src = "int f() {\n\
+                    \tint w = 0;\n\
+                    \tfor (int k = 0; k < 6; k++) {\n\
+                    \t\tswitch (k) {\n\
+                    \t\t\tcase 1: continue;\n\
+                    \t\t\tcase 4: break;\n\
+                    \t\t\tdefault: w += k;\n\
+                    \t\t}\n\
+                    \t\tw += 100;\n\
+                    \t}\n\
+                    \treturn w;\n\
+                    }";
+        // k=0: w+=0,+100; k=1: skip; k=2: +2,+100; k=3: +3,+100; k=4: +100; k=5: +5,+100.
+        assert_eq!(
+            int_result(src, &[]),
+            100 + 2 + 100 + 3 + 100 + 100 + 5 + 100
+        );
+    }
+
+    #[test]
+    fn case_labels_are_constant_expressions_converted_to_the_scrutinee_type() {
+        let src = "int f(int x) { switch (x) { case -1: return 1; case 2 * 3 + 1: return 2; \
+                    case (1 << 3) | 2: return 3; case ~0 & 0xF0: return 4; \
+                    case 5 > 3 ? 100 : 200: return 5; } return 0; }";
+        assert_eq!(int_result(src, &[-1]), 1);
+        assert_eq!(int_result(src, &[7]), 2);
+        assert_eq!(int_result(src, &[10]), 3);
+        assert_eq!(int_result(src, &[0xF0]), 4);
+        assert_eq!(int_result(src, &[100]), 5);
+        assert_eq!(int_result(src, &[200]), 0);
+        // case -1 against an unsigned scrutinee is 4294967295, as in C.
+        let src =
+            "int f() { uint32_t u = 4294967295u; switch (u) { case -1: return 1; } return 0; }";
+        assert_eq!(int_result(src, &[]), 1);
+        // A narrow scrutinee is promoted to int, so a case value past its
+        // range can never match (456 doesn't wrap to 200 the way storing
+        // it in a uint8_t does).
+        let src = "int f(int x) { uint8_t b = x; switch (b) { case 200: return 1; case 456: return 2; } return 0; }";
+        assert_eq!(int_result(src, &[200]), 1);
+        assert_eq!(int_result(src, &[456]), 1); // stored into b first: 456 -> 200
+        let src = "int f(int x) { uint8_t b = x; switch (b) { case 456: return 2; } return 0; }";
+        assert_eq!(int_result(src, &[456]), 0);
+    }
+
+    #[test]
+    fn the_switch_scrutinee_is_evaluated_exactly_once() {
+        let src = "int f() { int i = 0; switch (i++) { case 0: i += 10; break; case 1: i += 100; break; } return i; }";
+        assert_eq!(int_result(src, &[]), 11);
+    }
+
+    #[test]
+    fn bad_switches_are_clean_compile_errors() {
+        for src in [
+            "int f(int x) { switch (x) { case 1: return 1; case 1: return 2; } return 0; }",
+            "int f(int x) { switch (x) { default: return 1; default: return 2; } return 0; }",
+            "int f(int x, int y) { switch (x) { case y: return 1; } return 0; }",
+            "int f(int x) { switch (x) { case 1 / 0: return 1; } return 0; }",
+            "int f() { continue; }",
+            "int f() { break; }",
+        ] {
+            assert!(is_compile_error(src), "{src}");
+        }
+        // `continue` in a switch with no enclosing loop is an error too.
+        assert!(is_compile_error(
+            "int f(int x) { switch (x) { case 1: continue; } return 0; }"
+        ));
+    }
+
+    // ---- array initializers ----
+
+    #[test]
+    fn an_array_initializer_fills_the_listed_elements_and_zeroes_the_rest() {
+        let src = "int f() { int a[5] = {1, 2, 3}; \
+                    return a[0] + a[1] * 10 + a[2] * 100 + a[3] * 1000 + a[4] * 10000; }";
+        assert_eq!(int_result(src, &[]), 321);
+        assert_eq!(
+            int_result("int f() { int a[4] = {0}; return a[0] + a[3]; }", &[]),
+            0
+        );
+    }
+
+    #[test]
+    fn an_empty_first_length_takes_the_initializers_length() {
+        let src = "int f() { int a[] = {5, 6, 7, 8}; int s = 0; \
+                    for (int i = 0; i < 4; i++) { s += a[i] * (i + 1); } return s; }";
+        assert_eq!(int_result(src, &[]), 5 + 12 + 21 + 32);
+    }
+
+    #[test]
+    fn two_dimensional_initializers_work_nested_flat_and_partial() {
+        let src = "int f() {\n\
+                    \tint m[2][3] = {{1, 2}, {4}};\n\
+                    \treturn m[0][0] + m[0][1] * 10 + m[0][2] * 100 + m[1][0] * 1000 + m[1][1] * 10000;\n\
+                    }";
+        assert_eq!(int_result(src, &[]), 1 + 20 + 4000);
+        // Brace elision: bare values fill row after row.
+        let src = "int f() {\n\
+                    \tint e[2][2] = {1, 2, 3};\n\
+                    \treturn e[0][0] + e[0][1] * 10 + e[1][0] * 100 + e[1][1] * 1000;\n\
+                    }";
+        assert_eq!(int_result(src, &[]), 1 + 20 + 300);
+        let src = "int f() { int m[][2] = {1, 2, {3, 4}, 5}; return m[0][1] + m[1][0] * 10 + m[1][1] * 100 + m[2][0] * 1000 + m[2][1]; }";
+        assert_eq!(int_result(src, &[]), 2 + 30 + 400 + 5000);
+    }
+
+    #[test]
+    fn a_local_initializer_runs_again_each_time_the_declaration_does() {
+        // t[1] must be back to zero on every pass, t[0] is the loop counter.
+        let src = "int f() { int s = 0;\n\
+                    \tfor (int k = 0; k < 3; k++) { int t[3] = {k}; t[1] += 10; s += t[0] + t[1] + t[2]; }\n\
+                    \treturn s; }";
+        assert_eq!(int_result(src, &[]), 10 + (1 + 10) + (2 + 10));
+        // A dirty cell from a previous pass is cleared by the next one.
+        let src = "int f() { int s = 0;\n\
+                    \tfor (int k = 0; k < 2; k++) { int a[100] = {1}; s += a[99]; a[99] = 7; }\n\
+                    \treturn s; }";
+        assert_eq!(int_result(src, &[]), 0);
+    }
+
+    #[test]
+    fn initializer_values_can_be_expressions_and_convert_to_the_element_type() {
+        assert_eq!(
+            int_result("int f(int x) { int a[3] = {x, x + 1, x * 2}; return a[0] + a[1] * 10 + a[2] * 100; }", &[4]),
+            4 + 50 + 800
+        );
+        let src = "int f() { uint8_t a[2] = {300, -1}; return a[0] * 1000 + a[1]; }";
+        assert_eq!(int_result(src, &[]), 44 * 1000 + 255);
+    }
+
+    #[test]
+    fn bad_array_initializers_are_clean_compile_errors() {
+        for src in [
+            "int f() { int a[2] = {1, 2, 3}; return 0; }",
+            "int f() { int a[2] = {{1}, 2}; return 0; }",
+            "int f() { int a[2] = 5; return 0; }",
+            "int f() { int m[2][2] = {{1, 2, 3}, {4}}; return 0; }",
+            "int f() { int m[1][2] = {{1, 2}, {3, 4}}; return 0; }",
+        ] {
+            assert!(is_compile_error(src), "{src}");
+        }
+    }
+
+    // ---- globals and static locals ----
+
+    #[test]
+    fn a_global_is_initialized_before_the_entry_function_runs() {
+        let src = "int g = 5;\nint main() { return g * 2; }";
+        assert_eq!(int_result(src, &[]), 10);
+        let src = "int g = 3 + 4 * 2;\nuint32_t h = 4000000000u;\nint main() { return g + (int)(h / 1000000); }";
+        assert_eq!(int_result(src, &[]), 11 + 4000);
+        // No initializer: zero, like any C static.
+        assert_eq!(int_result("int g;\nint main() { return g; }", &[]), 0);
+    }
+
+    #[test]
+    fn functions_share_globals_and_see_each_others_writes() {
+        let src = "int g_n;\n\
+                    void bump(int by) { g_n += by; }\n\
+                    int read() { return g_n; }\n\
+                    int main(int x) { bump(x); bump(x * 2); g_n++; return read() * 10 + g_n; }";
+        assert_eq!(int_result(src, &[4]), (4 + 8 + 1) * 10 + 13);
+    }
+
+    #[test]
+    fn increment_and_compound_assignment_work_on_globals_and_return_old_values() {
+        let src = "int g = 10;\nint main() { int a = g++; int b = ++g; int c = g--; g *= 3; return a * 1000 + b * 100 + c * 10 + g; }";
+        // a=10 (g=11), b=12 (g=12), c=12 (g=11), g=33.
+        assert_eq!(int_result(src, &[]), 10 * 1000 + 12 * 100 + 12 * 10 + 33);
+    }
+
+    #[test]
+    fn a_global_array_with_an_initializer_is_shared_and_can_be_passed_on() {
+        let src = "int table[5] = {10, 20, 30};\n\
+                    int sum(int a[], int n) { int s = 0; for (int i = 0; i < n; i++) { s += a[i]; } return s; }\n\
+                    void set(int i, int v) { table[i] = v; }\n\
+                    int main() { set(3, 5); set(4, 7); return sum(table, 5) * 100 + table[3]; }";
+        assert_eq!(int_result(src, &[]), (10 + 20 + 30 + 5 + 7) * 100 + 5);
+    }
+
+    #[test]
+    fn global_two_dimensional_arrays_index_and_initialize_row_major() {
+        let src = "uint8_t grid[3][4] = {{1, 2, 3, 4}, {5, 6}};\n\
+                    int main() { grid[2][3] = 300; return grid[0][2] * 1000 + grid[1][1] * 100 + grid[1][2] * 10 + grid[2][3]; }";
+        assert_eq!(int_result(src, &[]), 3000 + 600 + 44);
+    }
+
+    #[test]
+    fn a_local_shadows_a_global_of_the_same_name() {
+        let src = "int x = 100;\nint main() { int r = x; int x = 5; return r * 1000 + x; }";
+        // Only one flat table per function: the later local shadows from its
+        // declaration onward, and the earlier read still sees the global.
+        assert_eq!(int_result(src, &[]), 100 * 1000 + 5);
+    }
+
+    #[test]
+    fn a_static_local_keeps_its_value_between_calls_and_initializes_once() {
+        let src = "int next() { static int n = 10; n += 3; return n; }\n\
+                    int main() { int a = next(); int b = next(); int c = next(); return a * 10000 + b * 100 + c; }";
+        assert_eq!(int_result(src, &[]), 13 * 10000 + 16 * 100 + 19);
+    }
+
+    #[test]
+    fn static_const_tables_inside_a_function_work() {
+        let src = "int f(int i) { static const int t[4] = {5, 7, 9, 11}; return t[i] + t[3 - i]; }";
+        for i in 0..4 {
+            assert_eq!(
+                int_result(src, &[i]),
+                [5, 7, 9, 11][i as usize] + [5, 7, 9, 11][3 - i as usize]
+            );
+        }
+        // Two functions can each have a static of the same name.
+        let src = "int a() { static int n; n++; return n; }\n\
+                    int b() { static int n = 100; n++; return n; }\n\
+                    int main() { a(); b(); return a() * 1000 + b(); }";
+        assert_eq!(int_result(src, &[]), 2 * 1000 + 102);
+    }
+
+    #[test]
+    fn global_and_local_arrays_dont_overlap() {
+        let src = "int g[4] = {1, 2, 3, 4};\n\
+                    int main() { int l[4] = {10, 20, 30, 40}; g[3] = 99; return g[0] + l[0] + l[3] * 100 + g[3] * 10000; }";
+        assert_eq!(int_result(src, &[]), 1 + 10 + 4000 + 990000);
+    }
+
+    #[test]
+    fn globals_must_have_constant_initializers() {
+        for src in [
+            "int h = nope;\nint main() { return h; }",
+            "int g = 1;\nint h = g + 1;\nint main() { return h; }",
+            "int h[2] = {1, nope};\nint main() { return 0; }",
+            "int g;\nint g;\nint main() { return 0; }",
+            "int g[2] = 5;\nint main() { return 0; }",
+        ] {
+            assert!(is_compile_error(src), "{src}");
+        }
+    }
+
+    // ---- ++/-- ----
+
+    #[test]
+    fn postfix_yields_the_old_value_and_prefix_the_new_one() {
+        let src = "int f() { int i = 5; int a = i++; int b = ++i; int c = i--; int d = --i; \
+                    return a * 10000 + b * 1000 + c * 100 + d * 10 + i; }";
+        // a=5 (i=6), b=7 (i=7), c=7 (i=6), d=5 (i=5).
+        assert_eq!(int_result(src, &[]), 50000 + 7000 + 700 + 50 + 5);
+    }
+
+    #[test]
+    fn array_elements_support_both_forms_and_a_subscript_is_evaluated_once() {
+        let src = "int f() {\n\
+                    \tint c[4] = {0, 0, 0, 0}; int i = 0;\n\
+                    \tc[1]++; c[1]++; ++c[2]; c[3]--;\n\
+                    \tint a = c[1]++; int b = ++c[1];\n\
+                    \tint d = c[i++]++;\n\
+                    \treturn a * 10000 + b * 1000 + c[1] * 100 + c[0] * 10 + i + d * 100000;\n\
+                    }";
+        // c[1]: 0,1,2; a = 2 (c[1]=3), b = 4 (c[1]=4); d = c[0]++ = 0 -> c[0] = 1, i = 1.
+        assert_eq!(int_result(src, &[]), 20000 + 4000 + 400 + 10 + 1);
+    }
+
+    #[test]
+    fn a_queue_push_with_a_postfix_index_stores_at_the_old_index() {
+        let src = "int f(int n) {\n\
+                    \tint q[8]; int tail = 0;\n\
+                    \tfor (int i = 0; i < n; i++) { q[tail++] = i * 3 + 1; }\n\
+                    \tint s = 0;\n\
+                    \tfor (int i = 0; i < tail; i++) { s = s * 5 + q[i]; }\n\
+                    \treturn s * 10 + tail;\n\
+                    }";
+        for n in [0i64, 1, 4, 8] {
+            let mut s = 0;
+            for i in 0..n {
+                s = s * 5 + (i * 3 + 1);
+            }
+            assert_eq!(int_result(src, &[n]), s * 10 + n, "n = {n}");
+        }
+    }
+
+    #[test]
+    fn increment_wraps_in_the_variables_own_type() {
+        assert_eq!(
+            int_result("int f() { uint8_t u = 255; u++; return u; }", &[]),
+            0
+        );
+        assert_eq!(
+            int_result("int f() { int8_t s = 127; ++s; return s; }", &[]),
+            -128
+        );
+        assert_eq!(
+            int_result("int f() { uint16_t u = 0; u--; return u; }", &[]),
+            65535
+        );
+        // The postfix value is the old one, un-wrapped.
+        assert_eq!(
+            int_result(
+                "int f() { uint8_t u = 255; int old = u++; return old * 1000 + u; }",
+                &[]
+            ),
+            255_000
+        );
+    }
+
+    #[test]
+    fn a_side_effecting_subscript_under_postfix_is_evaluated_once() {
+        let src =
+            "int f() { int a[4] = {0, 0, 0, 0}; int i = 0; a[i = i + 1]++; return i * 10 + a[1]; }";
+        assert_eq!(int_result(src, &[]), 11);
+    }
+
+    #[test]
+    fn incrementing_a_non_variable_is_still_rejected() {
+        assert!(is_compile_error("int f() { int a[3]; a++; return 0; }"));
     }
 }
