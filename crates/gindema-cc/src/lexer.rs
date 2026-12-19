@@ -31,6 +31,17 @@
 //! separators (not real C, unlike `ubel_stratum`'s Rust-style `1_000`);
 //! no character or string literals (v1 has no `char` type); no
 //! floating-point literals (v1 has no float type).
+//!
+//! `#` lines used to be a blanket `#[logos(skip ...)]` -- *every*
+//! preprocessor directive, `#define` included, silently vanished. They're
+//! real tokens now ([`Token::Hash`]): [`tokenize`] lexes them like
+//! anything else and hands the whole stream to [`crate::preprocessor`],
+//! which implements `#define`/`#undef`/`#ifdef`/`#ifndef`/`#if`/`#elif`/
+//! `#else`/`#endif` and `enum` constant folding for real, and turns an
+//! unsupported directive (`#include`, `#error`, anything it doesn't
+//! recognize) into a clear compile error instead of eating it quietly --
+//! see that module's own doc comment for the preprocessor's scope and its
+//! documented simplifications.
 
 use logos::Logos;
 
@@ -69,7 +80,6 @@ impl std::fmt::Display for LexError {
 #[logos(skip r"[ \t\r\n\f]+")]
 #[logos(skip(r"//[^\n]*", allow_greedy = true))]
 #[logos(skip r"/\*([^*]|\*[^/])*\*/")]
-#[logos(skip(r"#[^\n]*", allow_greedy = true))]
 pub enum Token {
     /// `int`.
     #[token("int")]
@@ -138,6 +148,14 @@ pub enum Token {
     /// `default`.
     #[token("default")]
     DefaultKw,
+    /// `enum`. Only meaningful as its own standalone declaration
+    /// (`enum [Name] { A [, B = expr]*, [,]? };`), consumed entirely and
+    /// folded into named integer constants by [`crate::preprocessor`]
+    /// before the parser ever runs -- `parser.rs` never sees this token.
+    /// Not supported as a type specifier (`enum Color c;` doesn't parse):
+    /// an enum constant is a plain `int`, exactly like a macro constant.
+    #[token("enum")]
+    Enum,
 
     /// An identifier: `[A-Za-z_][A-Za-z0-9_]*`, after every keyword above
     /// has had first refusal at the same text. A keyword's `#[token]`
@@ -291,6 +309,15 @@ pub enum Token {
     /// `,`.
     #[token(",")]
     Comma,
+    /// `#`. Only meaningful at the start of a preprocessor directive line
+    /// (`#define`, `#if`, ...) -- see [`crate::preprocessor`], which
+    /// consumes every directive before the parser ever sees a token
+    /// stream. Nothing else in this restricted C subset uses a bare `#`
+    /// (no stringize, no token-paste), so any other appearance of one is
+    /// still routed through the same directive handling and reported
+    /// there.
+    #[token("#")]
+    Hash,
     /// `;`.
     #[token(";")]
     Semi,
@@ -411,17 +438,46 @@ fn classify_int_literal(slice: &str, bits: i64) -> Result<Token, String> {
 /// iterator -- gindema-cc compiles one small function at a time, not large
 /// files, so holding the whole token list in memory isn't a concern here.
 pub fn tokenize(source: &str) -> Result<Vec<(Token, usize)>, CcError> {
+    crate::preprocessor::run(lex_raw_with_adjacency(source)?)
+}
+
+/// Lexes `source` into raw tokens with no preprocessing at all -- every
+/// `#` line and every `enum` still present exactly as written. Used
+/// directly by this module's own tests, which check lexing in isolation
+/// from preprocessing -- the real pipeline ([`tokenize`]) goes straight
+/// to [`lex_raw_with_adjacency`] instead, so this is test-only.
+#[cfg(test)]
+fn lex_raw(source: &str) -> Result<Vec<(Token, usize)>, CcError> {
+    Ok(lex_raw_with_adjacency(source)?
+        .into_iter()
+        .map(|(t, l, _)| (t, l))
+        .collect())
+}
+
+/// Like `lex_raw` (this module's own tests), but each token also carries whether it sits
+/// immediately against the one before it in the source, with no
+/// whitespace or comment between (`true` for the very first token --
+/// there's nothing before it to have a gap from). [`crate::preprocessor`]
+/// needs this for exactly one thing: telling `#define NAME(...)`
+/// (function-like, no gap before the `(`) apart from `#define NAME (...)`
+/// (object-like, whose body merely starts with a parenthesized
+/// expression) -- see that module's doc comment.
+fn lex_raw_with_adjacency(source: &str) -> Result<Vec<(Token, usize, bool)>, CcError> {
     let mut lexer = Token::lexer(source);
     let mut tokens = Vec::new();
+    let mut prev_end = 0usize;
     while let Some(result) = lexer.next() {
-        let line = 1 + source[..lexer.span().start].matches('\n').count();
+        let span = lexer.span();
+        let line = 1 + source[..span.start].matches('\n').count();
+        let adjacent = tokens.is_empty() || span.start == prev_end;
+        prev_end = span.end;
         match result {
             Ok(Token::IntLit(bits)) => {
                 let token = classify_int_literal(lexer.slice(), bits)
                     .map_err(|msg| CcError::Lex(line, msg))?;
-                tokens.push((token, line));
+                tokens.push((token, line, adjacent));
             }
-            Ok(token) => tokens.push((token, line)),
+            Ok(token) => tokens.push((token, line, adjacent)),
             Err(e) => return Err(CcError::Lex(line, e.to_string())),
         }
     }
@@ -433,7 +489,7 @@ mod tests {
     use super::*;
 
     fn toks(source: &str) -> Vec<Token> {
-        tokenize(source)
+        lex_raw(source)
             .unwrap()
             .into_iter()
             .map(|(t, _)| t)
@@ -555,9 +611,12 @@ mod tests {
     }
 
     #[test]
-    fn line_comments_block_comments_and_preprocessor_lines_are_skipped() {
+    fn line_comments_and_block_comments_are_skipped() {
+        // '#define' used to be swallowed by the same blanket skip as
+        // comments -- it's a real, working directive now (see
+        // preprocessor.rs), so this only tests comments in isolation.
         assert_eq!(
-            toks("// a comment\nint /* inline */ x; # define FOO 1\nreturn x;"),
+            toks("// a comment\nint /* inline */ x;\nreturn x;"),
             vec![
                 Token::Int,
                 Token::Ident("x".to_string()),
@@ -663,5 +722,9 @@ mod tests {
         // ...but only as whole words.
         assert_eq!(toks("dont"), vec![Token::Ident("dont".to_string())]);
         assert_eq!(toks("cases"), vec![Token::Ident("cases".to_string())]);
+    }
+    #[test]
+    fn hash_and_enum_are_real_tokens_now() {
+        assert_eq!(toks("# enum"), vec![Token::Hash, Token::Enum]);
     }
 }

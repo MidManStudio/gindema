@@ -31,7 +31,14 @@ standard C semantics. `static`/`inline`/`const` are accepted and
 silently ignored on functions and locals so real signatures tokenize
 (`static` on a *variable* does mean something, see below).
 Array declarations take brace initializers, and variables can be
-declared at file scope or `static` inside a function.
+declared at file scope or `static` inside a function. Real preprocessing
+runs before any of this: `#define`/`#undef` (object- and function-like
+macros), `#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif`, and `enum`
+constant folding are all implemented for real (see `preprocessor.rs`'s
+section) -- an earlier version treated every `#...` line as a comment, so
+`#define` had no effect at all, silently. An array dimension can now be
+any constant expression, not just a bare literal (`int a[2 * 5]`), shared
+with `switch`'s own case-label constant folding (see `const_eval.rs`).
 Fixed-size arrays of any scalar type and any number of dimensions
 (`int arr[10];`, `int grid[12][16];`) exist too, backed by `gindema-vm`'s
 global heap and laid out row-major like real C's own flat memory -- the
@@ -53,14 +60,23 @@ array, and a row of a multi-dimensional array (`grid[y]`) can only be
 indexed on through to an element (`grid[y][x]`) or handed to a function
 that takes an array, not used as a value anywhere else. The entry
 function can't take array parameters either (a host can only pass it
-scalars). See codegen.rs's section for the rest of what's not yet
-supported there (general bounds checking, initializer lists, `++`/`--` on
-an element, a non-literal array length).
+scalars). `enum` is constants-only: `enum Color c;` (a variable of enum
+type) doesn't parse -- an enum constant is just a named `int`. The
+preprocessor is one physical line per directive (no backslash
+continuation), has no `#`/`##` (stringize/token-paste) or variadic
+macros, and `#include` is a clean, explicit error rather than something
+that could ever work (gindema-cc compiles one flattened translation
+unit). See codegen.rs's section for what's not yet supported there
+(general runtime bounds checking, block-scoped shadowing, `++`/`--` on
+something that isn't a variable or array element).
 
 **Pipeline status:** complete end-to-end for the scope above -- source
-string, `tokenize` (lexer.rs), `parse` (parser.rs), `compile_program`
-(codegen.rs), a runnable `gindema_vm::Program`. `codegen::compile(source)`
-does all three in one call.
+string, `tokenize` (lexer.rs, which now also runs real preprocessing --
+see `preprocessor.rs`), `parse`/`parse_unit` (parser.rs), `compile_program`/
+`compile_unit` (codegen.rs), a runnable `gindema_vm::Program`.
+`codegen::compile(source)` does the whole thing in one call for a
+functions-only source; `compile_unit`/`parse_unit` additionally take file-
+scope variables.
 
 **The three design problems identified while scoping codegen** -- boolean
 coercion, unsigned comparison, and multi-function slot allocation -- **are
@@ -77,10 +93,14 @@ section.
 
 ## lib.rs
 
-Crate root. Re-exports `CcError` ([`error.rs`](#errorrs)) and `tokenize`/
-`Token` ([`lexer.rs`](#lexerrs)). Depends on `gindema-vm` (not yet used --
-nothing emits bytecode yet, hence the current `unused dependency` cargo
-warning, which is expected to go away once `codegen.rs` exists).
+Crate root. Re-exports `CcError` ([`error.rs`](#errorrs)), `tokenize`/
+`Token` ([`lexer.rs`](#lexerrs)), `parse` ([`parser.rs`](#parserrs)), and
+`CType` ([`types.rs`](#typesrs)). The full pipeline, in order: `tokenize`
+(lexer.rs) runs the raw lexer, then hands the result straight to
+`preprocessor::run` ([`preprocessor.rs`](#preprocessorrs)) before the
+parser ever sees a token; `parse`/`parse_unit` (parser.rs) builds the AST;
+`codegen::compile`/`compile_unit` (codegen.rs) emits a real
+`gindema_vm::Program`.
 
 ## error.rs
 
@@ -116,8 +136,21 @@ two real risks rather than assume them away:
   class differently: it recomputes each token's line by counting newlines
   in the *original source* up to that token's absolute span start, which
   `logos` always tracks correctly regardless of `skip` -- so whitespace,
-  line comments, block comments, and whole `#...` preprocessor lines are
-  all plain `skip`s here, with no hand-maintained counter to drift.
+  line comments and block comments are plain `skip`s here, with no
+  hand-maintained counter to drift. A `#...` line is NOT a skip anymore --
+  see the fix history below and [`preprocessor.rs`](#preprocessorrs).
+
+**Token adjacency.** `lex_raw_with_adjacency` records, alongside each
+token's line, whether it sits flush against the one immediately before it
+in the source (no whitespace or comment between). The public `tokenize`
+pipeline always goes through this; only this module's own tests call the
+plain, adjacency-free `lex_raw` (now `#[cfg(test)]`, since nothing in the
+real pipeline needs it once preprocessing moved past the old blanket-skip
+behavior). The one consumer of the adjacency bit is
+[`preprocessor.rs`](#preprocessorrs), which needs it for exactly one
+decision: `#define FOO(x)` (function-like) vs. `#define FOO (x)`
+(object-like, whose body happens to start with a parenthesized
+expression) -- indistinguishable from the tokens alone without it.
 
 **Literal handling.** Decimal and `0x`/`0X` hex integer literals only (no
 octal -- a leading-zero sequence like `0123` lexes as plain decimal 123,
@@ -143,21 +176,170 @@ neither a `char` nor a float type.
 
 **Fix history:** `logos` 0.16 rejects an unbounded `[^\n]*` skip pattern
 outright (a lint against accidental quadratic reads) unless the pattern is
-marked `#[logos(skip(pattern, allow_greedy = true))]`; both the `//` line
-comment and `#` preprocessor-line skips needed this. Clippy's
-`duplicated_attributes` lint then flashed a false positive on the two
-`allow_greedy = true` arguments appearing on separate attributes on the
-same item -- suppressed with a scoped `#[allow(clippy::duplicated_attributes)]`
-right above the enum, with a comment explaining why.
+marked `#[logos(skip(pattern, allow_greedy = true))]`; the `//` line
+comment skip needed this (the `#` skip that originally needed the same
+thing is gone now -- see below). Clippy's `duplicated_attributes` lint
+then flashed a false positive on two `allow_greedy = true` arguments on
+separate attributes on the same item -- suppressed with a scoped
+`#[allow(clippy::duplicated_attributes)]` right above the enum, with a
+comment explaining why. This was from when `#` lines were still a
+`#[logos(skip(r"#[^\n]*", allow_greedy = true))]` match: *every*
+preprocessor directive, `#define` included, silently vanished with no
+error. `#` is a real token now (`Token::Hash`), `enum` a real keyword, and
+`tokenize` hands the whole raw stream to `preprocessor.rs` to actually
+implement them -- the fix for that whole class of silent wrongness, not
+just a different way of writing the same skip.
 
 **Verified (this sandbox):** builds, `clippy -D warnings`, and `fmt
---check` all clean; `cargo test -p gindema-cc` passes 11/11 (keyword/
-identifier priority, suffix stripping, the `u64`-fits/`i64`-doesn't
-bit-pattern case, an oversized literal as a lex error, comment/
-preprocessor skipping, line numbers advancing across skipped text, every
-multi-character operator taking priority over its own prefix, every
-single-character operator, an unrecognized character as a lex error, and
-a small real function tokenizing end-to-end).
+--check` all clean; `cargo test -p gindema-cc` passes 15/15 for this file
+alone (every test from before, still passing, plus the new `Hash`/`Enum`
+tokens) -- see `preprocessor.rs`'s own section for the preprocessing
+pipeline's own, much larger test suite, which lives there instead.
+
+## preprocessor.rs
+
+Real `#define`/`#undef`/`#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`#endif`
+and `enum` constant folding, run by `tokenize` between raw lexing and the
+parser. Replaces what used to be a blanket `#[logos(skip(r"#[^\n]*"))]`:
+*every* `#...` line, `#define` included, silently vanished, with no error
+at all -- a real, previously-undetected correctness gap this closes.
+
+**Design, end to end:** `run` walks the raw token stream (a `VecDeque`,
+since macro expansion needs to splice tokens back in for rescanning) once,
+left to right. A `#` always starts a directive, consumed through
+`handle_directive` regardless of whether the surrounding code is currently
+active -- that's what lets nested `#if`/`#endif` inside a dead branch
+still track their own depth correctly without evaluating anything in it.
+Everything else is dropped outright while inactive (including an `enum`'s
+own tokens, one at a time), checked, expanded, or macro-looked-up while
+active.
+
+**Macros** (`Macro::Object`/`Macro::Function`, `define_macro`,
+`try_expand`/`expand_fully`): an object-like macro just splices its body
+back onto the front of the queue for rescanning (so one macro referencing
+another keeps expanding transitively). A function-like one additionally
+parses its parameter list once at definition time (`BodyTok::Param(i)`
+resolved by index, not re-matched by name at every call site), and at each
+call site gathers arguments by splitting on top-level commas
+(`collect_args`/`take_until`, paren/bracket-aware, so `F((1, 2), 3)` is
+two arguments, not three) -- fully macro-expanding each argument with the
+*current* table before substituting it in, matching C's own argument-
+prescan rule. `NAME()` is zero arguments for a zero-parameter macro, one
+empty argument for a one-parameter one, exactly as in real C. Expansion is
+capped by a shared step counter (`tick`/`MAX_EXPANSION_STEPS`) rather than
+real cpp's per-name hide sets -- simpler, and loses nothing a
+self-referential macro (pathological, not something real code needs
+partially expanded) would have given anyway.
+
+**Whitespace-sensitive function-like detection:** `#define FOO(x) ...` is
+function-like; `#define FOO (x) ...` (a space before the `(`) is an
+ordinary object-like macro whose body happens to start with a
+parenthesized expression -- the common real-world idiom of parenthesizing
+a macro's whole body. Getting this right needs real adjacency information
+the rest of this module's plain `(Token, usize)` processing doesn't carry,
+so it's handled once, up front, by `function_like_decisions`: a read-only
+pre-scan of the *original*, span-aware input (`lex_raw_with_adjacency`,
+see `lexer.rs`) that records, in source order, whether the token right
+after each `#define`'s name is a gap-free `(`. `handle_directive`'s own
+`#define` handling pops one decision off this queue per directive it
+processes (guaranteed to line up 1:1, since the pre-scan counts every
+`#define` textually, active or not, exactly like the main loop does) --
+confining the one place this module needs span/whitespace awareness to a
+single, separate, 30-line function, rather than threading a third field
+through every queue operation in the file.
+
+**Conditional compilation** (`CondFrame`, `#ifdef`/`#ifndef`/`#if`/
+`#elif`/`#else`/`#endif`): one frame per open `#if`-family block,
+`active` tracking whether code under it is currently live and
+`any_taken` whether some branch of the same chain already matched (so a
+later `#elif`/`#else` in the same chain is inactive regardless of its own
+condition). `seen_else` catches `#else after #else` and `#elif after
+#else`, both clean errors -- an early version didn't track this at all
+and silently accepted either. `#if`/`#elif`'s own condition is only
+evaluated when the *enclosing* scope is active; inside a dead branch it's
+skipped entirely, so referencing an undefined name or dividing by zero in
+code nobody's compiling doesn't error.
+
+**`#if`/`#elif` evaluation** (`eval_condition`, `substitute_defined`,
+`eval_const_tokens`): `defined X` / `defined(X)` is resolved against the
+macro table *before* anything else is expanded (so `defined`'s own operand
+is never itself substituted), then the rest is fully macro-expanded, then
+any identifier still bare becomes `0` (C's own rule for an undefined name
+in a controlling expression), then evaluated by a small, self-contained
+precedence-climbing evaluator (`pp_ternary` down to `pp_primary`) over
+plain, untyped 64-bit integers -- correct for `#if` by the C standard's
+own rules (it specifies `intmax_t` arithmetic, not type-aware promotion).
+Neither this evaluator nor `enum`'s (below) short-circuits `&&`/`||`/
+`?:` -- both sides are always evaluated, matching `const_eval.rs`'s
+existing behavior (used for `switch` case labels and array dimensions)
+rather than introducing a second, differently-behaved one.
+
+**`enum` folding** (`handle_enum`): `enum [Name] { A [, B = expr]*, [,]?
+};` is recognized inline in the main scan (not as a `#` directive -- a
+bare keyword), fully consumed, and dropped from the output entirely.
+Each constant auto-increments from the previous one (or 0 initially)
+unless given its own value, which can reference an *earlier* constant in
+the same `enum` (`enum { W = 10, H = W * 2 }`) since each one is inserted
+into the macro table immediately after being evaluated. That insertion is
+the whole mechanism: an enum constant becomes a single-token object-like
+macro (`literal_token_for`, `IntLit` if it fits an `i32`, else a `TypedLit`
+long), so every later reference substitutes exactly the way a `#define`d
+constant would, with no separate lookup path anywhere else in the
+pipeline -- including as an array dimension (`parser.rs`'s
+`parse_dim_len` never has to know enums exist at all). An enum value
+referencing an unresolved name is a real error here (unlike `#if`'s
+fold-to-0 rule) -- confusing "genuinely undefined" with "this is a
+preprocessor condition" would be wrong for a value the rest of the program
+is actually going to use. `enum` as a *type* (`enum Color c;`, declaring a
+variable) isn't supported -- an enum constant is just a named `int`,
+nothing more.
+
+**`#pragma`/`#line` are silent no-ops; `#include`/`#error`/anything else
+unrecognized are real, clear errors** (`gindema-cc compiles a single
+translation unit`, the `#error` message rendered from its tokens,
+`unknown preprocessor directive '#foo'`) -- the direct fix for the old
+blanket-skip behavior swallowing all of these with no feedback at all.
+
+**Known, deliberate simplifications**, each documented in the module's own
+doc comment: one physical line per directive (no backslash continuation);
+no `#`/`##` (stringize/token-paste -- there's no string type for `#` to
+produce anyway) and no variadic macros, either a clean error; redefining a
+macro silently overwrites, no identical-redefinition check.
+
+**Verified (this sandbox):** 43 preprocessor tests (object- and
+function-like macro expansion including transitive, argument pre-
+expansion, comma-in-parens argument splitting, arity mismatches, the
+zero/one-argument `NAME()` distinction, variadic and duplicate-parameter
+errors, self-referential-expansion as a clean error rather than a hang,
+every conditional-compilation shape including nested, `defined()` in both
+forms, undefined-name-becomes-0, dead-branch conditions never evaluated,
+stray/duplicate/unterminated `#else`/`#elif`/`#endif`, `enum` auto-
+increment, explicit values, cross-referencing, named/anonymous, huge
+values typed `long`, an enum value referencing an undefined name as a real
+error, an enum inside a dead branch defining nothing, `#pragma`/`#line`
+no-ops, `#error` firing only when active, `#include` and an unknown
+directive as clean errors but silent when dead, the whitespace-sensitive
+function-like-macro distinction working both ways, and a realistic
+composite mixing `#define`+`enum`+`#if` together) plus 2 new lexer tests
+(`Hash`/`Enum` as real tokens). Mutation-checked: disabling object-macro
+splicing, dropping function-macro argument substitution, forcing every
+`#if` condition to evaluate true, skipping `enum` auto-increment,
+evaluating a dead branch's condition instead of skipping it, and forcing
+every `#define NAME(` to be function-like regardless of whitespace each
+fail the relevant tests or the gcc cross-check below. Full workspace fmt
+/ clippy `-D warnings` / test sweep clean (566 tests, up from 521).
+
+**Real cross-check against gcc 13.3.0:** 65/65 new (565/565 total)
+identical across three programs: nested object- and function-like macros
+(`MAX`/`MIN`/`CLAMP`/`SQUARE`) sizing and filling a 2D array (30 inputs);
+a named `enum` and an anonymous one together with `static const` lookup
+tables and macro-derived array dimensions, including a parenthesized
+object-like macro (`#define COLS (ROWS + 2)`) (16); and
+`#ifdef`/`#ifndef`/`#if`/`#elif`/`#else`/`defined()`/`#if 0` all in one
+function (5). The harness fails against a broken `enum` auto-increment
+(0/16) and, separately (validated via the unit tests above, since it
+doesn't compile as a drop-in harness mutation), broken object-macro
+splicing.
 
 ## types.rs
 
@@ -279,12 +461,18 @@ with no backtracking needed either way. The same function is also where
 an array declaration (`ty name[len];`, `ty name[rows][cols];`, and so on
 for any number of dimensions) branches off from an ordinary variable
 declaration, once a `[` follows the name, into `parse_array_dims`, which
-reads every `[len]` suffix that follows. Each `len` must be a plain
-non-negative integer literal that fits in a `u32` (a negative one, or one
-too big, is a parse error rather than a silent truncation), not a general
-constant expression (`arr[2 + 3]` doesn't parse, in *any* dimension, and
-neither does an empty `m[3][]`), and there's no initializer-list syntax
-(`= { ... }`) for an array at all yet.
+reads every `[len]` suffix that follows. Each `len` is parsed as a real
+constant expression (`parse_conditional`, the same one everything else
+uses) and folded to a `u32` by `const_eval.rs`'s shared `const_eval` --
+`int a[2 * 5]`, `int a[(1 << 4) - 1]` all parse now (an earlier version
+only accepted a single literal token). A negative result, one that
+doesn't fit `u32`, or one referencing a genuine runtime variable
+(`int a[n]`, `n` a parameter) is still a parse error -- `const_eval`
+rejects `Expr::Ident` outright, the same as it always has for a `switch`
+case label -- and an empty `m[3][]` still is too. A `#define`d or `enum`
+constant used as a dimension doesn't even reach this: by the time the
+parser sees it, `preprocessor.rs` has already turned it into a literal
+token.
 
 **Assignment targets, generalized for arrays.** `parse_assignment` no
 longer special-cases "an identifier immediately followed by `=`" as its
@@ -306,22 +494,64 @@ long as one follows -- this is what lets `matrix[i][j]` parse at all
 codegen is what then flattens a complete chain of them into one row-major
 offset.
 
-**Verified (this sandbox):** 60/60 tests across lexer+types+parser (was
-34, +26 across the multi-function and arrays follow-ups); build/clippy/
-fmt clean for the crate and for a full workspace sweep. Covers: every v1
-type name and `void`/`(void)` parameters, real operator precedence
-(including that relational binds looser than `+`/`-` and `&&`/`||` looser
-still), right-associative assignment and compound-assign desugaring
-(now for both a bare name and an array element), prefix and postfix
-`++`/`--` desugaring identically, a real `for` loop with a declared
-counter and a postfix-increment step (the motivating case), `if`/
-`else if`/`else` chains, a call with arguments, an array declaration, 
-reading and writing an array element, compound-assignment to an array
-element, nested indexing parsing structurally (`matrix[i][j]`), an
-array length that isn't a literal as an error, an invalid assignment
+**Verified (this sandbox), history through the gindem-26 delivery:** 60/60
+tests across lexer+types+parser at the time (was 34, +26 across the
+multi-function and arrays follow-ups); build/clippy/fmt clean for the
+crate and for a full workspace sweep. Covers: every v1 type name and
+`void`/`(void)` parameters, real operator precedence (including that
+relational binds looser than `+`/`-` and `&&`/`||` looser still),
+right-associative assignment and compound-assign desugaring (now for both
+a bare name and an array element), prefix and postfix `++`/`--`
+desugaring identically, a real `for` loop with a declared counter and a
+postfix-increment step (the motivating case), `if`/`else if`/`else`
+chains, a call with arguments, an array declaration, reading and writing
+an array element, compound-assignment to an array element, nested
+indexing parsing structurally (`matrix[i][j]`), an invalid assignment
 target as an error, and a few parse-error shapes (missing semicolon,
 unclosed brace, a token that can't start an expression) each carrying a
-real line number.
+real line number. (The "array length that isn't a literal is an error"
+case this used to cover is superseded -- see the constant-expression
+dimension support above, and the final verification summary at the end
+of this document for that delivery's own count.)
+
+## const_eval.rs
+
+A new file this delivery, extracted straight out of `codegen.rs`:
+`const_eval`, `const_convert`, and `ternary_type` moved here verbatim
+(only their call sites changed, from `Self::foo` to a bare `foo` plus a
+`use` line), with no behavior change. The reason: `parser.rs` needs
+`const_eval` too now, for a constant-expression array dimension (see
+`parser.rs`'s section above), and parser.rs depending on codegen.rs to
+reach it would have been backwards -- parsing shouldn't need codegen to
+exist. Both now import this module instead.
+
+Evaluates an integer constant expression (a `switch` case label, now also
+an array dimension) at compile time with real `CType`s threaded through
+every step -- `(uint8_t)300` folds to `44`, not `300`, matching exactly
+what the same expression would produce if compiled and run. This is
+deliberately a *different*, independent evaluator from
+`preprocessor.rs`'s own (used for `#if`/`#elif` and `enum` values): that
+one is plain, untyped 64-bit arithmetic (correct for `#if` specifically,
+since the C standard itself says to evaluate it in `intmax_t`); this one
+needs real types because an array dimension or case label can involve a
+cast, and getting the width/signedness wrong there would silently produce
+the wrong bound or the wrong match. Neither short-circuits `&&`/`||`/
+`?:` -- both sides are always evaluated, so a branch that's never "taken"
+by the result can still error (e.g. a division by zero in it); this is
+carried over unchanged from before the extraction, not a new choice made
+during it.
+
+**Verified (this sandbox):** no new tests of its own -- the function
+bodies are unchanged, so the existing `switch`/case-label tests in
+`codegen.rs` and the new constant-expression-dimension tests in
+`parser.rs` cover it from both call sites. `cargo doc` (diffed against a
+pristine pre-delivery clone) confirmed the move introduced zero new
+broken intra-doc links -- five did turn up at first (one real one, a
+doc-comment link to the now-private `Codegen` struct from a different
+module, plus four pre-existing ones in `preprocessor.rs`/`lexer.rs`
+surfaced by the same pass), fixed by dropping the link markup on each
+rather than widening any visibility just for docs. Full workspace fmt /
+clippy `-D warnings` / test sweep clean.
 
 ## codegen.rs
 
@@ -763,3 +993,17 @@ each of five deliberately broken variants -- a wrong `uint8_t` mask (150
 mismatches), no integer promotion (77), postfix returning the new value
 (6), `switch` arms that never fall through (10), and global initializers
 skipped (8) -- so the passes are not vacuous.
+
+**Verified (this sandbox), the preprocessor/`enum`/constant-dimension
+batch as a whole:** 246/246 gindema-cc tests (up from 201) and 566 across
+the workspace. Per-file detail and mutation checks are in
+`preprocessor.rs`'s and `parser.rs`'s sections above; this entry is the
+single combined count for the delivery, matching every earlier one in
+this document.
+
+**Real cross-check against gcc 13.3.0, same batch:** 565/565 identical
+(the earlier 514 plus 65 new) across twenty-one programs -- detailed in
+`preprocessor.rs`'s section above (macros, enums, ifdef). Full workspace
+fmt / clippy `-D warnings` / test sweep clean; applying the delivery via
+the real scaffold mechanism on a fresh clone reproduced all of the above
+byte-identically.

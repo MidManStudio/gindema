@@ -79,6 +79,7 @@ use gindema_vm::{LabelId, Program, ProgramBuilder, Value};
 use crate::ast::{
     BinOp, CaseLabel, Expr, Function, Global, Initializer, Lvalue, Stmt, SwitchArm, UnOp,
 };
+use crate::const_eval::{const_convert, const_eval, ternary_type};
 use crate::error::CcError;
 use crate::types::CType;
 
@@ -1097,8 +1098,8 @@ impl<'a> Codegen<'a> {
                         }
                     }
                     CaseLabel::Case(e) => {
-                        let (value, value_ty) = Self::const_eval(e)?;
-                        let value = Self::const_convert(value, value_ty, ty);
+                        let (value, value_ty) = const_eval(e)?;
+                        let value = const_convert(value, value_ty, ty);
                         if !seen.insert(value) {
                             return Err(CcError::Parse(
                                 e.line(),
@@ -1127,125 +1128,6 @@ impl<'a> Codegen<'a> {
         self.loop_labels.pop();
         self.builder.place_label(end);
         Ok(())
-    }
-
-    /// `value` converted to `to` the way a C conversion of a *constant*
-    /// does (see [`Codegen::convert`] for the run-time version).
-    fn const_convert(value: i64, _from: CType, to: CType) -> i64 {
-        if to == CType::Bool {
-            i64::from(value != 0)
-        } else if to.needs_truncate() {
-            to.truncate(value)
-        } else {
-            value
-        }
-    }
-
-    /// Evaluates an integer constant expression -- literals, casts,
-    /// operators and `?:` over them -- at compile time, with C's own
-    /// conversion rules, returning its value and type. Anything that
-    /// names a variable or calls a function is an error.
-    fn const_eval(e: &Expr) -> Result<(i64, CType), CcError> {
-        let not_const =
-            |line: usize| CcError::Parse(line, "expression is not an integer constant".to_string());
-        match e {
-            Expr::IntLit(v, _) => Ok((*v, CType::Int)),
-            Expr::TypedLit(v, ty, _) => Ok((*v, *ty)),
-            Expr::BoolLit(b, _) => Ok((i64::from(*b), CType::Int)),
-            Expr::Cast(ty, inner, _) => {
-                let (v, from) = Self::const_eval(inner)?;
-                Ok((Self::const_convert(v, from, *ty), *ty))
-            }
-            Expr::Unary(op, inner, _) => {
-                let (v, t) = Self::const_eval(inner)?;
-                match op {
-                    UnOp::Not => Ok((i64::from(v == 0), CType::Int)),
-                    UnOp::Neg => {
-                        let t = t.promote();
-                        Ok((Self::const_convert(v.wrapping_neg(), t, t), t))
-                    }
-                    UnOp::BitNot => {
-                        let t = t.promote();
-                        Ok((Self::const_convert(!v, t, t), t))
-                    }
-                }
-            }
-            Expr::Ternary(c, a, b, _) => {
-                let (cv, _) = Self::const_eval(c)?;
-                let (av, at) = Self::const_eval(a)?;
-                let (bv, bt) = Self::const_eval(b)?;
-                let ty = Self::ternary_type(at, bt);
-                Ok(if cv != 0 {
-                    (Self::const_convert(av, at, ty), ty)
-                } else {
-                    (Self::const_convert(bv, bt, ty), ty)
-                })
-            }
-            Expr::Binary(op, l, r, line) => {
-                let (lv, lt) = Self::const_eval(l)?;
-                let (rv, rt) = Self::const_eval(r)?;
-                match op {
-                    BinOp::And => return Ok((i64::from(lv != 0 && rv != 0), CType::Int)),
-                    BinOp::Or => return Ok((i64::from(lv != 0 || rv != 0), CType::Int)),
-                    BinOp::Shl | BinOp::Shr => {
-                        let ty = lt.promote();
-                        let a = Self::const_convert(lv, lt, ty);
-                        let n = (Self::const_convert(rv, rt, rt.promote()) & 63) as u32;
-                        let shifted = if *op == BinOp::Shl {
-                            a.wrapping_shl(n)
-                        } else if ty.is_unsigned() {
-                            ((a as u64) >> n) as i64
-                        } else {
-                            a >> n
-                        };
-                        return Ok((Self::const_convert(shifted, ty, ty), ty));
-                    }
-                    _ => {}
-                }
-                let ty = CType::usual(lt, rt);
-                let (a, b) = (
-                    Self::const_convert(lv, lt, ty),
-                    Self::const_convert(rv, rt, ty),
-                );
-                let unsigned = ty.is_unsigned();
-                let ord = if unsigned {
-                    (a as u64).cmp(&(b as u64))
-                } else {
-                    a.cmp(&b)
-                };
-                let value = match op {
-                    BinOp::Lt => return Ok((i64::from(ord.is_lt()), CType::Int)),
-                    BinOp::Gt => return Ok((i64::from(ord.is_gt()), CType::Int)),
-                    BinOp::Le => return Ok((i64::from(ord.is_le()), CType::Int)),
-                    BinOp::Ge => return Ok((i64::from(ord.is_ge()), CType::Int)),
-                    BinOp::Eq => return Ok((i64::from(ord.is_eq()), CType::Int)),
-                    BinOp::Ne => return Ok((i64::from(ord.is_ne()), CType::Int)),
-                    BinOp::Add => a.wrapping_add(b),
-                    BinOp::Sub => a.wrapping_sub(b),
-                    BinOp::Mul => a.wrapping_mul(b),
-                    BinOp::Div | BinOp::Mod => {
-                        if b == 0 {
-                            return Err(CcError::Parse(
-                                *line,
-                                "division by zero in a constant expression".to_string(),
-                            ));
-                        }
-                        match (op, unsigned) {
-                            (BinOp::Div, true) => ((a as u64) / (b as u64)) as i64,
-                            (BinOp::Div, false) => a.wrapping_div(b),
-                            (_, true) => ((a as u64) % (b as u64)) as i64,
-                            (_, false) => a.wrapping_rem(b),
-                        }
-                    }
-                    BinOp::BitAnd => a & b,
-                    BinOp::BitOr => a | b,
-                    BinOp::BitXor => a ^ b,
-                    _ => return Err(not_const(*line)),
-                };
-                Ok((Self::const_convert(value, ty, ty), ty))
-            }
-            other => Err(not_const(other.line())),
-        }
     }
 
     /// Adds `v` to the constant pool and returns its index -- reusing the
@@ -1623,7 +1505,7 @@ impl<'a> Codegen<'a> {
             }
             Expr::Cast(ty, _, _) => *ty,
             Expr::Ternary(_, then_value, else_value, _) => {
-                Self::ternary_type(self.infer_type(then_value)?, self.infer_type(else_value)?)
+                ternary_type(self.infer_type(then_value)?, self.infer_type(else_value)?)
             }
             Expr::Unary(UnOp::Not, _, _) => CType::Bool,
             Expr::Unary(UnOp::Neg | UnOp::BitNot, inner, _) => self.infer_type(inner)?.promote(),
@@ -1649,16 +1531,6 @@ impl<'a> Codegen<'a> {
                     .return_ty
             }
         })
-    }
-
-    /// `c ? a : b`'s type: `bool` if both branches are, otherwise the
-    /// usual arithmetic conversion of the two.
-    fn ternary_type(a: CType, b: CType) -> CType {
-        if a == CType::Bool && b == CType::Bool {
-            CType::Bool
-        } else {
-            CType::usual(a, b)
-        }
     }
 
     /// Compiles `expr`, leaving exactly one value on the stack. Every
@@ -1692,8 +1564,7 @@ impl<'a> Codegen<'a> {
                 self.convert(from, *ty, *line)
             }
             Expr::Ternary(cond, then_value, else_value, _) => {
-                let ty =
-                    Self::ternary_type(self.infer_type(then_value)?, self.infer_type(else_value)?);
+                let ty = ternary_type(self.infer_type(then_value)?, self.infer_type(else_value)?);
                 self.compile_condition(cond)?;
                 let else_label = self.builder.new_label();
                 let end_label = self.builder.new_label();

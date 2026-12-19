@@ -35,6 +35,7 @@ use crate::ast::{
     BinOp, CaseLabel, Expr, Function, Global, Initializer, Lvalue, Param, Stmt, SwitchArm,
     TranslationUnit, UnOp,
 };
+use crate::const_eval::const_eval;
 use crate::error::CcError;
 use crate::lexer::{tokenize, Token};
 use crate::types::{self, CType};
@@ -567,29 +568,23 @@ fn parse_array_dims_allowing_none(
     parse_array_dims(tokens, eof_line)
 }
 
-/// One array dimension's length: a non-negative integer literal that
-/// fits in a `u32` (not a general constant expression). Consumes just the
-/// literal, not the brackets around it.
+/// One array dimension's length: any constant integer expression (real
+/// arithmetic, not just a bare literal -- `int a[2 * 5]`, `int a[1 << 4]`;
+/// a `#define`d or `enum` constant already became a literal token before
+/// the parser ever runs, see `preprocessor.rs`, so this only has to
+/// evaluate genuine operators). Negative or over `u32::MAX` is a clean
+/// error, same as before.
 fn parse_dim_len(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<u32, CcError> {
-    let len = match tokens.first() {
-        Some((Token::IntLit(v), _)) if *v >= 0 && *v <= i64::from(u32::MAX) => *v as u32,
-        Some((t, l)) => {
-            return Err(CcError::Parse(
-                *l,
-                format!(
-                    "expected a fixed array length (a non-negative integer literal), found {t:?}"
-                ),
-            ))
-        }
-        None => {
-            return Err(CcError::Parse(
-                eof_line,
-                "expected a fixed array length, found end of input".to_string(),
-            ))
-        }
-    };
-    bump(tokens);
-    Ok(len)
+    let line = line_at(tokens, eof_line);
+    let expr = parse_conditional(tokens, eof_line)?;
+    let (value, _ty) = const_eval(&expr)?;
+    if value < 0 || value > i64::from(u32::MAX) {
+        return Err(CcError::Parse(
+            line,
+            format!("array dimension {value} is out of range (must fit in a u32)"),
+        ));
+    }
+    Ok(value as u32)
 }
 
 fn parse_if(tokens: &mut &[(Token, usize)], eof_line: usize) -> Result<Stmt, CcError> {
@@ -1364,10 +1359,10 @@ mod tests {
     }
 
     #[test]
-    fn every_dimension_must_be_a_literal_not_just_the_first() {
-        let err = parse("int f() { int m[3][2 + 2]; return 0; }").unwrap_err();
-        assert!(matches!(err, CcError::Parse(1, _)));
-        // A missing second length (`m[3][]`) is an error too, not a
+    fn every_dimension_can_be_a_constant_expression_not_just_the_first() {
+        let funcs = parse("int f() { int m[3][2 + 2]; return 0; }").unwrap();
+        assert!(matches!(&funcs[0].body[0], Stmt::ArrayDecl { dims, .. } if dims == &vec![3, 4]));
+        // A missing second length (`m[3][]`) is still an error, not a
         // silently-accepted incomplete type.
         let err = parse("int f() { int m[3][]; return 0; }").unwrap_err();
         assert!(matches!(err, CcError::Parse(1, _)));
@@ -1521,8 +1516,16 @@ mod tests {
     }
 
     #[test]
-    fn an_array_length_must_be_a_literal_not_an_expression() {
-        let err = parse("int f() { int arr[2 + 3]; return 0; }").unwrap_err();
+    fn an_array_length_can_be_a_constant_expression_now() {
+        // Used to be an error -- a dimension now accepts real arithmetic,
+        // not just a bare literal (see parse_dim_len / const_eval.rs).
+        let funcs = parse("int f() { int arr[2 + 3]; return 0; }").unwrap();
+        assert!(matches!(&funcs[0].body[0], Stmt::ArrayDecl { dims, .. } if dims == &vec![5]));
+    }
+
+    #[test]
+    fn an_array_length_referencing_a_real_variable_is_still_a_parse_error() {
+        let err = parse("int f(int n) { int arr[n]; return 0; }").unwrap_err();
         assert!(matches!(err, CcError::Parse(1, _)));
     }
 
@@ -1599,7 +1602,6 @@ mod tests {
             "int a[][0]",
             "int a[][n]",
             "int a[n]",
-            "int g[][2 + 2]",
             "int a[",
             "int a[]]",
         ] {
